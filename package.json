@@ -1,0 +1,22 @@
+{
+  "name": "spatial-window-3d",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Dual-smartphone Off-Axis 3D Spatial Display & Camera Recorder with WebRTC P2P, ArUco/PnP, WebXR, and IMU+OpticalFlow hybrid tracking",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "vite build",
+    "preview": "vite preview --host"
+  },
+  "dependencies": {
+    "js-aruco2": "^2.0.0",
+    "jsqr": "^1.4.0",
+    "peerjs": "^1.5.5",
+    "qrcode": "^1.5.4",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "vite": "^6.2.0"
+  }
+}
