@@ -251,18 +251,21 @@ export class OffAxisDisplayScene {
     });
 
     this.gyroOuter = new THREE.Mesh(new THREE.TorusGeometry(unit * 1.05, unit * 0.055, 24, 96), metalMat);
+    this.gyroOuter.rotation.set(0.42, 0.35, 0);
     this.gyroOuter.castShadow = true;
     this.gyroGroup.add(this.gyroOuter);
 
     this.gyroMid = new THREE.Mesh(new THREE.TorusGeometry(unit * 0.78, unit * 0.048, 20, 72), accentMat);
+    this.gyroMid.rotation.set(-0.28, 0.72, 0.35);
     this.gyroMid.castShadow = true;
     this.gyroGroup.add(this.gyroMid);
 
     this.gyroInner = new THREE.Mesh(new THREE.OctahedronGeometry(unit * 0.42, 0), coreMat);
+    this.gyroInner.rotation.set(0.45, 0.65, 0.2);
     this.gyroInner.castShadow = true;
     this.gyroGroup.add(this.gyroInner);
 
-    // Pop-out orbiting beacon that intentionally crosses z = 0 OUT IN FRONT of the screen!
+    // Pop-out fixed beacons positioned cleanly IN FRONT of the screen plane (z > 0)
     this.popOrbitGroup = new THREE.Group();
     this.popOrbitGroup.position.set(0, 0, 0);
     const orbGeo = new THREE.SphereGeometry(unit * 0.16, 24, 24);
@@ -274,7 +277,7 @@ export class OffAxisDisplayScene {
       roughness: 0.2,
     });
     this.popOrb1 = new THREE.Mesh(orbGeo, orbMat);
-    this.popOrb1.position.set(0, 0, minDim * 0.28); // Reaches z > 0 (in front of screen!)
+    this.popOrb1.position.set(0, 0, minDim * 0.28); // Fixed in front of screen (z > 0)
     this.popOrb1.castShadow = true;
     this.popOrbitGroup.add(this.popOrb1);
 
@@ -286,7 +289,7 @@ export class OffAxisDisplayScene {
       roughness: 0.2,
     });
     this.popOrb2 = new THREE.Mesh(new THREE.SphereGeometry(unit * 0.12, 20, 20), orb2Mat);
-    this.popOrb2.position.set(unit * 0.65, 0, minDim * 0.16);
+    this.popOrb2.position.set(unit * 0.65, unit * 0.32, minDim * 0.16);
     this.popOrbitGroup.add(this.popOrb2);
 
     this.gyroGroup.add(this.popOrbitGroup);
@@ -317,6 +320,7 @@ export class OffAxisDisplayScene {
       });
       const mesh = new THREE.Mesh(geo, mat);
       mesh.position.set(cfg.x, cfg.y, cfg.z);
+      mesh.rotation.set(0.35 + i * 0.28, 0.55 + i * 0.35, 0.12);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
       this.terrariumGroup.add(mesh);
@@ -495,29 +499,9 @@ export class OffAxisDisplayScene {
       this.renderEyeMm.y += (this.targetEyeMm.y - this.renderEyeMm.y) * smoothFactor;
       this.renderEyeMm.z += (this.targetEyeMm.z - this.renderEyeMm.z) * smoothFactor;
 
-      // Animate showcase 3D objects
-      const t = now * 0.001;
-      if (this.scenePreset === 'gyro' && this.gyroOuter) {
-        this.gyroOuter.rotation.x = t * 0.45;
-        this.gyroOuter.rotation.y = t * 0.32;
-        this.gyroMid.rotation.y = -t * 0.72;
-        this.gyroMid.rotation.z = t * 0.4;
-        this.gyroInner.rotation.x = -t * 0.6;
-        this.gyroInner.rotation.y = t * 0.85;
-        this.popOrbitGroup.rotation.y = t * 0.65;
-        this.popOrbitGroup.rotation.x = Math.sin(t * 0.5) * 0.22;
-      } else if (this.scenePreset === 'terrarium' && this.terrariumItems) {
-        for (const item of this.terrariumItems) {
-          item.mesh.rotation.x = t * 0.35 + item.phase;
-          item.mesh.rotation.y = t * 0.5 + item.phase;
-          item.mesh.position.y = item.baseY + Math.sin(t * 1.1 + item.phase) * 0.004;
-        }
-      } else if (this.scenePreset === 'custom') {
-        if (this.customMixer) {
-          this.customMixer.update(dt);
-        } else if (this.customModelRoot) {
-          this.customModelRoot.rotation.y = Math.sin(t * 0.45) * 0.45;
-        }
+      // Keep 3D models completely stationary so off-axis camera parallax is unmistakable
+      if (this.scenePreset === 'custom' && this.customMixer) {
+        this.customMixer.update(dt);
       }
 
       this._updateOffAxisCamera();
