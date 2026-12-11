@@ -156,9 +156,13 @@ export class CleanCanvasRecorder {
   }
 
   _startDrawLoop() {
-    const loop = () => {
+    let lastDrawMs = 0;
+    const loop = (now) => {
       if (!this.isRecording) return;
-      this._drawVideoFrame();
+      if (now - lastDrawMs >= 32) {
+        lastDrawMs = now;
+        this._drawVideoFrame();
+      }
       this._drawRaf = requestAnimationFrame(loop);
     };
     this._drawRaf = requestAnimationFrame(loop);

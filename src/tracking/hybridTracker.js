@@ -7,7 +7,11 @@
  */
 
 import jsQR from 'jsqr';
-import { createArucoDetector, getSessionMarkerWorldLayout } from '../shared/aruco.js';
+import {
+  createArucoDetector,
+  getSessionMarkerWorldLayout,
+  restrictDetectorToMarkerSet,
+} from '../shared/aruco.js';
 import { DEFAULT_CAMERA_POSE, DEFAULT_DISPLAY_SETTINGS } from '../shared/config.js';
 import { PoseSmoother } from '../shared/filters.js';
 import { estimateIntrinsics, estimatePoseFromQR, solvePlanarPnP } from './pnpSolver.js';
@@ -34,6 +38,7 @@ export class HybridTracker {
       qrSizeMm: 46,
     };
     this.markerLayout = getSessionMarkerWorldLayout(this.displayConfig);
+    restrictDetectorToMarkerSet(this.detector, this.displayConfig.mset);
 
     // Tracking state
     this.mode = 'lost'; // 'marker' | 'webxr' | 'flow_imu' | 'lost'
@@ -53,6 +58,7 @@ export class HybridTracker {
       ),
     };
     this.markerLayout = getSessionMarkerWorldLayout(this.displayConfig);
+    restrictDetectorToMarkerSet(this.detector, this.displayConfig.mset);
   }
 
   setFocalScale(focalScale) {

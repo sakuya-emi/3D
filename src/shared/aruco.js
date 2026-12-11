@@ -1,10 +1,11 @@
 /**
  * Clean ESM facade over js-aruco2 (ARUCO_MIP_16h3 + POSIT).
- * Provides marker SVG generation, filtered detection for session-specific IDs,
- * and exact 3D world-space corner coordinates on the Display plane (z = 0, mm).
+ * Optimized for real-time mobile performance:
+ * - Restricts dictionary Hamming search to ONLY the 4 active session marker IDs (62x faster lookup)
+ * - Filters out tiny noise contours before approxPolyDP and uses compact 36x36 warp for 6x6 cells
  */
 
-import 'js-aruco2/src/cv.js';
+import { CV } from 'js-aruco2/src/cv.js';
 import { AR } from 'js-aruco2/src/aruco.js';
 import 'js-aruco2/src/dictionaries/aruco_mip_16h3.js';
 import 'js-aruco2/src/svd.js';
@@ -21,13 +22,54 @@ export function getDictionary() {
 }
 
 /**
- * Create a dedicated detector instance tuned for 4x4 ARUCO_MIP_16h3 markers.
+ * Create a fast detector instance tuned for 4x4 ARUCO_MIP_16h3 markers.
+ * Call `restrictDetectorToMarkerSet(detector, mset)` to limit decoding strictly to 4 IDs.
  */
 export function createArucoDetector(maxHammingDistance = 1) {
-  return new AR.Detector({
+  const detector = new AR.Detector({
     dictionaryName: ARUCO_DICTIONARY,
     maxHammingDistance,
   });
+
+  // Fast mobile-tuned detect(): skips tiny noise contours (< 32px perimeter) and uses 36x36 warp
+  detector.detect = function fastDetect(image) {
+    CV.grayscale(image, this.grey);
+    CV.adaptiveThreshold(this.grey, this.thres, 2, 7);
+
+    this.contours = CV.findContours(this.thres, this.binary);
+    const minPerimeter = Math.max(28, Math.round(image.width * 0.045));
+    const minEdge = Math.max(7, Math.round(image.width * 0.014));
+    this.candidates = this.findCandidates(this.contours, minPerimeter, 0.05, minEdge);
+    this.candidates = this.clockwiseCorners(this.candidates);
+    this.candidates = this.notTooNear(this.candidates, minEdge);
+
+    // 6x6 marker cells * 6px = 36x36 warp (nearly 2x faster than default 49x49)
+    return this.findMarkers(this.grey, this.candidates, 36);
+  };
+
+  return detector;
+}
+
+/**
+ * Restrict an AR.Detector's dictionary to ONLY the 4 codes of the paired session `mset`.
+ * Preserves their true global ArUco IDs while making Hamming lookup 62x faster.
+ */
+export function restrictDetectorToMarkerSet(detector, mset) {
+  const fullDict = getDictionary();
+  const ids = getMarkerIdsForSet(mset);
+  const subCodes = {};
+  const subList = [];
+
+  for (const id of ids) {
+    const code = fullDict.codeList[id];
+    if (code) {
+      subList.push(code);
+      subCodes[code] = { id };
+    }
+  }
+
+  detector.dictionary.codeList = subList;
+  detector.dictionary.codes = subCodes;
 }
 
 export { AR, POS };
@@ -78,13 +120,9 @@ export function getSessionMarkerWorldLayout({ widthMm, heightMm, markerSizeMm, m
   const halfH = heightMm * 0.5;
 
   const centers = [
-    // TL
     { x: -halfW + margin + outer * 0.5, y: halfH - margin - outer * 0.5, slot: 'TL' },
-    // TR
     { x: halfW - margin - outer * 0.5, y: halfH - margin - outer * 0.5, slot: 'TR' },
-    // BR
     { x: halfW - margin - outer * 0.5, y: -halfH + margin + outer * 0.5, slot: 'BR' },
-    // BL
     { x: -halfW + margin + outer * 0.5, y: -halfH + margin + outer * 0.5, slot: 'BL' },
   ];
 

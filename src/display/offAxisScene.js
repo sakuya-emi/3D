@@ -44,10 +44,10 @@ export class OffAxisDisplayScene {
       alpha: false,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    // Cap pixelRatio at 1.5 to reduce mobile GPU fill-rate by ~44% while staying sharp
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.enabled = false;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.15;
 
@@ -58,31 +58,17 @@ export class OffAxisDisplayScene {
     this.camera = new THREE.PerspectiveCamera(45, 1, 0.01, 10);
     this.camera.matrixAutoUpdate = true;
 
-    // Studio lighting designed to accentuate depth & specular metallic surfaces
-    const hemi = new THREE.HemisphereLight(0xdbeafe, 0x111827, 0.7);
+    // Lightweight studio lighting (no expensive shadow map pass)
+    const hemi = new THREE.HemisphereLight(0xdbeafe, 0x111827, 0.85);
     this.scene.add(hemi);
 
-    this.keyLight = new THREE.DirectionalLight(0xfff7ed, 2.2);
+    this.keyLight = new THREE.DirectionalLight(0xfff7ed, 2.1);
     this.keyLight.position.set(0.18, 0.25, 0.35);
-    this.keyLight.castShadow = true;
-    this.keyLight.shadow.mapSize.set(1024, 1024);
-    this.keyLight.shadow.camera.near = 0.05;
-    this.keyLight.shadow.camera.far = 1.5;
-    const d = 0.25;
-    this.keyLight.shadow.camera.left = -d;
-    this.keyLight.shadow.camera.right = d;
-    this.keyLight.shadow.camera.top = d;
-    this.keyLight.shadow.camera.bottom = -d;
-    this.keyLight.shadow.bias = -0.0005;
     this.scene.add(this.keyLight);
 
-    this.rimLight = new THREE.PointLight(0x38bdf8, 1.8, 1.2, 1.4);
-    this.rimLight.position.set(-0.1, 0.08, -0.05);
+    this.rimLight = new THREE.DirectionalLight(0x38bdf8, 1.1);
+    this.rimLight.position.set(-0.2, 0.12, -0.1);
     this.scene.add(this.rimLight);
-
-    this.warmLight = new THREE.PointLight(0xf59e0b, 1.5, 1.2, 1.4);
-    this.warmLight.position.set(0.1, -0.08, 0.08);
-    this.scene.add(this.warmLight);
 
     this.roomGroup = new THREE.Group();
     this.scene.add(this.roomGroup);
@@ -240,35 +226,30 @@ export class OffAxisDisplayScene {
       emissive: 0x78350f,
       emissiveIntensity: 0.35,
     });
-    const coreMat = new THREE.MeshPhysicalMaterial({
+    const coreMat = new THREE.MeshStandardMaterial({
       color: 0x38bdf8,
       emissive: 0x0369a1,
-      emissiveIntensity: 0.6,
-      metalness: 0.2,
-      roughness: 0.1,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.08,
+      emissiveIntensity: 0.55,
+      metalness: 0.35,
+      roughness: 0.14,
     });
 
-    this.gyroOuter = new THREE.Mesh(new THREE.TorusGeometry(unit * 1.05, unit * 0.055, 24, 96), metalMat);
+    this.gyroOuter = new THREE.Mesh(new THREE.TorusGeometry(unit * 1.05, unit * 0.055, 16, 56), metalMat);
     this.gyroOuter.rotation.set(0.42, 0.35, 0);
-    this.gyroOuter.castShadow = true;
     this.gyroGroup.add(this.gyroOuter);
 
-    this.gyroMid = new THREE.Mesh(new THREE.TorusGeometry(unit * 0.78, unit * 0.048, 20, 72), accentMat);
+    this.gyroMid = new THREE.Mesh(new THREE.TorusGeometry(unit * 0.78, unit * 0.048, 14, 48), accentMat);
     this.gyroMid.rotation.set(-0.28, 0.72, 0.35);
-    this.gyroMid.castShadow = true;
     this.gyroGroup.add(this.gyroMid);
 
     this.gyroInner = new THREE.Mesh(new THREE.OctahedronGeometry(unit * 0.42, 0), coreMat);
     this.gyroInner.rotation.set(0.45, 0.65, 0.2);
-    this.gyroInner.castShadow = true;
     this.gyroGroup.add(this.gyroInner);
 
     // Pop-out fixed beacons positioned cleanly IN FRONT of the screen plane (z > 0)
     this.popOrbitGroup = new THREE.Group();
     this.popOrbitGroup.position.set(0, 0, 0);
-    const orbGeo = new THREE.SphereGeometry(unit * 0.16, 24, 24);
+    const orbGeo = new THREE.SphereGeometry(unit * 0.16, 16, 16);
     const orbMat = new THREE.MeshStandardMaterial({
       color: 0xfef3c7,
       emissive: 0xf59e0b,
@@ -278,7 +259,6 @@ export class OffAxisDisplayScene {
     });
     this.popOrb1 = new THREE.Mesh(orbGeo, orbMat);
     this.popOrb1.position.set(0, 0, minDim * 0.28); // Fixed in front of screen (z > 0)
-    this.popOrb1.castShadow = true;
     this.popOrbitGroup.add(this.popOrb1);
 
     const orb2Mat = new THREE.MeshStandardMaterial({
@@ -288,7 +268,7 @@ export class OffAxisDisplayScene {
       metalness: 0.3,
       roughness: 0.2,
     });
-    this.popOrb2 = new THREE.Mesh(new THREE.SphereGeometry(unit * 0.12, 20, 20), orb2Mat);
+    this.popOrb2 = new THREE.Mesh(new THREE.SphereGeometry(unit * 0.12, 16, 16), orb2Mat);
     this.popOrb2.position.set(unit * 0.65, unit * 0.32, minDim * 0.16);
     this.popOrbitGroup.add(this.popOrb2);
 

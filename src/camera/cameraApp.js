@@ -1,15 +1,16 @@
 /**
- * Camera Mode Controller:
- * - iOS-compliant start gesture requesting getUserMedia (environment) + DeviceMotion/Orientation permissions
- * - Supports direct QR URL pairing (?room=...&mset=...) AND built-in jsQR live scanner
- * - Runs HybridTracker (QR 4-corner initial calibration -> Layer A ArUco PnP -> Layer B WebXR / Flow+IMU)
- * - Streams ultra-low-latency 3D pose over PeerJS WebRTC DataChannel
- * - Records clean footage via CleanCanvasRecorder (preview HUD never burned into video)
+ * Camera Mode Controller (High-Performance Web Worker Architecture):
+ * - Offloads ArUco detection, jsQR scanning, Planar PnP, and Optical Flow to visionWorker.js
+ *   using zero-copy Transferable pixel buffers so the main thread stays responsive at 60 FPS.
+ * - Sends a new frame to the worker ONLY when idle AND when a fresh video frame has arrived.
+ * - iOS-compliant start gesture requesting getUserMedia (environment) + DeviceMotion/Orientation.
+ * - Records clean footage via CleanCanvasRecorder (preview HUD never burned into video).
  */
 
 import { getMarkerIdsForSet } from '../shared/config.js';
 import { CameraPeerClient } from '../shared/protocol.js';
-import { HybridTracker } from '../tracking/hybridTracker.js';
+import { OpticalFlowImuTracker } from '../tracking/opticalFlowImu.js';
+import { WebXRAnchorTracker } from '../tracking/webxrTracker.js';
 import { CleanCanvasRecorder } from './recorder.js';
 
 const CROP_PRESETS = [1.0, 1.15, 1.25, 1.38];
@@ -26,50 +27,127 @@ export class CameraApp {
     this.showMarkerBoxes = true;
     this.debugOpen = false;
     this.cropIndex = 0;
+    this.visionWidth = 448; // Fast & crisp default for 4x4 ArUco on mobile
     this.latestRecording = null;
 
-    // Offscreen vision analysis canvas (fast 720px-wide frame for ArUco + jsQR + Optical Flow)
+    // Offscreen downscale canvas for worker input
     this.visionCanvas = document.createElement('canvas');
     this.visionCtx = this.visionCanvas.getContext('2d', { willReadFrequently: true });
 
+    // Worker pipeline state (zero backlog: never queues frames)
+    this.worker = null;
+    this.workerBusy = false;
+    this.lastVideoTime = -1;
+    this._lastImuForwardMs = 0;
+
     // Telemetry metrics
     this.visionFps = 0;
-    this._fpsFrames = 0;
-    this._fpsAccumMs = 0;
-    this._lastFrameMs = performance.now();
+    this._visionFrames = 0;
+    this._fpsWindowStartMs = performance.now();
     this._lastPoseSendMs = 0;
     this._recTimerInterval = null;
     this._rafId = null;
     this.rttMs = null;
     this.connStatus = 'idle';
     this.lastResult = null;
+    this.lastVisionW = 448;
+    this.lastVisionH = 252;
 
-    this.tracker = new HybridTracker({
-      onWebXRChange: (active) => {
-        if (this.els?.btnWebxr) {
-          this.els.btnWebxr.classList.toggle('active', active);
-          this.els.btnWebxr.textContent = active ? 'WebXR ON' : 'WebXR SLAM';
-        }
-      },
+    // Main-thread sensor bridges (DeviceMotion + optional WebXR)
+    this.imuBridge = new OpticalFlowImuTracker();
+    this.webxr = new WebXRAnchorTracker((active) => {
+      if (this.els?.btnWebxr) {
+        this.els.btnWebxr.classList.toggle('active', active);
+        this.els.btnWebxr.textContent = active ? 'WebXR ON' : 'WebXR SLAM';
+      }
     });
 
-    if (this.pairedRoom) {
-      this.tracker.updateDisplayConfig({
-        widthMm: initialParams.widthMm || 64.5,
-        heightMm: initialParams.heightMm || 139.5,
-        mset: this.pairedMset,
-        markerSizeMm: initialParams.markerSizeMm,
-        markerMarginMm: initialParams.markerMarginMm,
-        qrSizeMm: initialParams.qrSizeMm,
-      });
-    }
+    this.initialDisplayConfig = {
+      widthMm: initialParams.widthMm || 64.5,
+      heightMm: initialParams.heightMm || 139.5,
+      mset: this.pairedMset,
+      markerSizeMm: initialParams.markerSizeMm,
+      markerMarginMm: initialParams.markerMarginMm,
+      qrSizeMm: initialParams.qrSizeMm,
+    };
 
     this._renderShell();
     this._bindElements();
     this.recorder = new CleanCanvasRecorder(this.els.video);
     this._bindEvents();
+    this._initWorker();
     this._checkWebXRSupport();
     this._initPeerClient();
+  }
+
+  _initWorker() {
+    this.worker = new Worker(new URL('../tracking/visionWorker.js', import.meta.url), {
+      type: 'module',
+    });
+
+    this.worker.postMessage({ type: 'config', config: this.initialDisplayConfig });
+
+    this.worker.onmessage = (ev) => {
+      const msg = ev.data;
+      if (!msg || msg.type !== 'result') return;
+      this.workerBusy = false;
+
+      const now = performance.now();
+      this._visionFrames++;
+      if (now - this._fpsWindowStartMs >= 500) {
+        this.visionFps = Math.round((this._visionFrames * 1000) / (now - this._fpsWindowStartMs));
+        this._visionFrames = 0;
+        this._fpsWindowStartMs = now;
+      }
+
+      this.lastVisionW = msg.width;
+      this.lastVisionH = msg.height;
+
+      // Handle QR pairing hit + initial 4-corner calibration
+      if (msg.qrHit && this.qrScanning) {
+        const qrHit = msg.qrHit;
+        this.pairedRoom = qrHit.room;
+        this.pairedMset = qrHit.mset;
+        this._setQrScanning(false);
+        this._refreshSessionLabels();
+        this.client.connect(this.pairedRoom, this.pairedMset);
+        if (qrHit.calibPos) {
+          this.webxr.syncAnchor(qrHit.calibPos, qrHit.calibR);
+          this.client.sendCalibration(qrHit.calibPos);
+          this._showToast(
+            `接続＆初期キャリブレーション完了 (Z=${Math.round(qrHit.calibPos.z)}mm)`
+          );
+        } else {
+          this._showToast(`Room ${this.pairedRoom.toUpperCase()} に接続中...`);
+        }
+      }
+
+      const result = msg.result;
+      if (!result) return;
+      this.lastResult = result;
+
+      // Sync WebXR SLAM anchor whenever Layer A has absolute marker lock
+      if (result.mode === 'marker' && result.pos && result.R) {
+        this.webxr.syncAnchor(result.pos, result.R);
+      }
+
+      // Stream pose over WebRTC P2P DataChannel
+      if (this.pairedRoom && result.pos && now - this._lastPoseSendMs >= 16) {
+        this._lastPoseSendMs = now;
+        this.client.sendPose({
+          x: result.pos.x,
+          y: result.pos.y,
+          z: result.pos.z,
+          mode: result.mode,
+          markerCount: result.markerCount,
+          confidence: result.confidence,
+        });
+      }
+
+      this._updateTrackingIndicator(result);
+      this._drawPreviewHud(result, msg.width, msg.height);
+      this._updateDebugPanel(result);
+    };
   }
 
   _initPeerClient() {
@@ -82,7 +160,7 @@ export class CameraApp {
         this.rttMs = rtt;
       },
       onConfig: (cfg) => {
-        this.tracker.updateDisplayConfig(cfg);
+        this.worker?.postMessage({ type: 'config', config: cfg });
         this.pairedMset = cfg.mset ?? this.pairedMset;
         this._refreshSessionLabels();
       },
@@ -93,7 +171,7 @@ export class CameraApp {
   }
 
   async _checkWebXRSupport() {
-    const supported = await this.tracker.webxr.checkSupport();
+    const supported = await this.webxr.checkSupport();
     if (this.els.btnWebxr) {
       this.els.btnWebxr.classList.toggle('hidden', !supported);
     }
@@ -119,7 +197,7 @@ export class CameraApp {
             <p class="gate-desc">${roomSummary}</p>
 
             <ul class="gate-checklist">
-              <li>背面カメラ映像から専用ArUcoマーカーをリアルタイム追跡</li>
+              <li>Web Worker 非同期処理で滑らかに専用ArUcoマーカーを追跡</li>
               <li>マーカー消失時は IMU（ジャイロ/加速度）＋オプティカルフローで自動補完</li>
               <li>トラッキングHUDは録画映像に焼き込まれません</li>
             </ul>
@@ -173,7 +251,7 @@ export class CameraApp {
             <span class="badge" id="imu-badge">IMU --</span>
           </div>
           <div class="debug-grid mono">
-            <div>FPS</div><div id="cdbg-fps">--</div>
+            <div>VISION FPS</div><div id="cdbg-fps">--</div>
             <div>RTT</div><div id="cdbg-rtt">-- ms</div>
             <div>MODE</div><div id="cdbg-mode">lost</div>
             <div>MARKERS</div><div id="cdbg-markers">0 / 4</div>
@@ -184,6 +262,14 @@ export class CameraApp {
             <div>SESSION</div><div id="cdbg-session">--</div>
           </div>
           <div class="debug-controls">
+            <label class="debug-slider-label">
+              <span>解析解像度（軽量化）</span>
+              <select id="select-vision-res" class="debug-select">
+                <option value="360">超軽量 (360px)</option>
+                <option value="448" selected>標準・高速 (448px)</option>
+                <option value="600">遠距離・高精度 (600px)</option>
+              </select>
+            </label>
             <label class="debug-slider-label">
               <span>焦点距離補正: <strong id="val-focal" class="mono">0.85x</strong></span>
               <input type="range" id="range-focal" min="0.60" max="1.35" step="0.02" value="0.85" />
@@ -279,6 +365,7 @@ export class CameraApp {
       cdbgY: q('cdbg-y'),
       cdbgZ: q('cdbg-z'),
       cdbgSession: q('cdbg-session'),
+      selectVisionRes: q('select-vision-res'),
       rangeFocal: q('range-focal'),
       valFocal: q('val-focal'),
       toggleMarkerBoxes: q('toggle-marker-boxes'),
@@ -310,18 +397,20 @@ export class CameraApp {
 
     this.els.btnRescanQr.addEventListener('click', () => {
       this._setQrScanning(!this.qrScanning);
+      this._drawPreviewHud(this.lastResult, this.lastVisionW, this.lastVisionH);
     });
 
     this.els.btnCancelQr.addEventListener('click', () => {
       this._setQrScanning(false);
+      this._drawPreviewHud(this.lastResult, this.lastVisionW, this.lastVisionH);
     });
 
     this.els.btnWebxr.addEventListener('click', async () => {
-      if (this.tracker.webxr.active) {
-        await this.tracker.webxr.stop();
+      if (this.webxr.active) {
+        await this.webxr.stop();
         this._showToast('WebXR SLAM を停止しました');
       } else {
-        const ok = await this.tracker.webxr.start(this.els.stage);
+        const ok = await this.webxr.start(this.els.stage);
         this._showToast(
           ok
             ? 'WebXR SLAM 補完を有効化しました'
@@ -330,14 +419,19 @@ export class CameraApp {
       }
     });
 
+    this.els.selectVisionRes.addEventListener('change', (e) => {
+      this.visionWidth = Number(e.target.value) || 448;
+    });
+
     this.els.rangeFocal.addEventListener('input', (e) => {
       const val = Number(e.target.value);
-      this.tracker.setFocalScale(val);
+      this.worker?.postMessage({ type: 'params', focalScale: val });
       this.els.valFocal.textContent = `${val.toFixed(2)}x`;
     });
 
     this.els.toggleMarkerBoxes.addEventListener('change', (e) => {
       this.showMarkerBoxes = e.target.checked;
+      this._drawPreviewHud(this.lastResult, this.lastVisionW, this.lastVisionH);
     });
 
     this.els.btnCropZoom.addEventListener('click', () => {
@@ -345,6 +439,7 @@ export class CameraApp {
       const zoom = CROP_PRESETS[this.cropIndex];
       this.recorder.setCropZoom(zoom);
       this.els.valCropZoom.textContent = `${zoom.toFixed(2)}×`;
+      this._drawPreviewHud(this.lastResult, this.lastVisionW, this.lastVisionH);
       this._showToast(
         zoom > 1
           ? `録画クロップ ${zoom.toFixed(2)}×（四隅マーカーを枠外へ）`
@@ -378,11 +473,11 @@ export class CameraApp {
     this.els.gateError.classList.add('hidden');
 
     // 1. Request iOS DeviceMotion / DeviceOrientation permissions inside click handler
-    const imuGranted = await this.tracker.requestSensorPermissions();
+    const imuGranted = await this.imuBridge.requestPermissions();
     this.els.imuBadge.textContent = imuGranted ? 'IMU ON' : 'IMU OFF';
     this.els.imuBadge.classList.toggle('badge-ok', imuGranted);
 
-    // 2. Request rear camera video stream
+    // 2. Request rear camera video stream (720p max keeps mobile decode & recording fast)
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       this._showGateError(
         'カメラAPIが利用できません。HTTPS接続（GitHub Pagesまたはmkcert/トンネル）でアクセスしてください。'
@@ -394,9 +489,9 @@ export class CameraApp {
       this.stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-          frameRate: { ideal: 30 },
+          width: { ideal: 960, max: 1280 },
+          height: { ideal: 540, max: 720 },
+          frameRate: { ideal: 30, max: 30 },
         },
         audio: false,
       });
@@ -406,14 +501,12 @@ export class CameraApp {
       this.els.video.muted = true;
       await this.els.video.play();
 
-      // Read hardware zoom if reported by MediaTrackSettings
       const track = this.stream.getVideoTracks()[0];
       const settings = track?.getSettings?.();
       if (settings?.zoom && settings.zoom > 1) {
-        this.tracker.setZoom(settings.zoom);
+        this.worker?.postMessage({ type: 'params', zoom: settings.zoom });
       }
 
-      // Reveal live camera UI
       this.els.startGate.classList.add('hidden');
       this.els.topbar.classList.remove('hidden');
       this.els.dock.classList.remove('hidden');
@@ -429,7 +522,7 @@ export class CameraApp {
       }
 
       this.running = true;
-      this._startVisionLoop();
+      this._startFramePump();
     } catch (err) {
       const msg =
         err?.name === 'NotAllowedError'
@@ -477,84 +570,70 @@ export class CameraApp {
 
   _syncHudCanvasSize() {
     const rect = this.els.stage.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.els.hudCanvas.width = Math.max(1, Math.round(rect.width * dpr));
-    this.els.hudCanvas.height = Math.max(1, Math.round(rect.height * dpr));
+    // Use 1x pixel ratio for preview overlay canvas (4x less fill cost than Retina dpr=2)
+    this.els.hudCanvas.width = Math.max(1, Math.round(rect.width));
+    this.els.hudCanvas.height = Math.max(1, Math.round(rect.height));
   }
 
-  _startVisionLoop() {
-    const process = (now) => {
+  /**
+   * Lightweight frame pump: only copies & transfers a frame when the Worker is idle
+   * and the video element has actually decoded a new frame (zero queue buildup).
+   */
+  _startFramePump() {
+    const pump = (now) => {
       if (!this.running) return;
-      this._rafId = requestAnimationFrame(process);
+      this._rafId = requestAnimationFrame(pump);
+
+      // Forward fresh IMU telemetry to worker (~30Hz)
+      if (this.imuBridge.imuActive && now - this._lastImuForwardMs >= 30) {
+        this._lastImuForwardMs = now;
+        this.worker?.postMessage({
+          type: 'imu',
+          nowMs: now,
+          gyro: { ...this.imuBridge.gyroRadPerSec },
+          accel: { ...this.imuBridge.linearAccel },
+        });
+      }
+
+      if (this.workerBusy || !this.worker) return;
 
       const video = this.els.video;
       if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
 
-      // Measure vision loop FPS
-      const dtMs = now - this._lastFrameMs;
-      this._lastFrameMs = now;
-      this._fpsFrames++;
-      this._fpsAccumMs += dtMs;
-      if (this._fpsAccumMs >= 500) {
-        this.visionFps = Math.round((this._fpsFrames * 1000) / this._fpsAccumMs);
-        this._fpsFrames = 0;
-        this._fpsAccumMs = 0;
-      }
+      // Skip duplicate frames when camera delivers 30fps on a 60/120Hz screen
+      if (video.currentTime === this.lastVideoTime) return;
+      this.lastVideoTime = video.currentTime;
 
-      // Downscale frame into analysis canvas (~720px wide for fast ArUco corner accuracy)
-      const targetW = Math.min(720, video.videoWidth);
+      const targetW = Math.min(this.visionWidth, video.videoWidth);
       const targetH = Math.round((targetW * video.videoHeight) / video.videoWidth);
       if (this.visionCanvas.width !== targetW || this.visionCanvas.height !== targetH) {
         this.visionCanvas.width = targetW;
         this.visionCanvas.height = targetH;
       }
+
       this.visionCtx.drawImage(video, 0, 0, targetW, targetH);
       const imageData = this.visionCtx.getImageData(0, 0, targetW, targetH);
+      const buffer = imageData.data.buffer;
 
-      // 1. In-app QR pairing + initial 4-corner perspective calibration
-      if (this.qrScanning) {
-        const qrHit = this.tracker.scanPairingQR(imageData, now);
-        if (qrHit) {
-          this.pairedRoom = qrHit.room;
-          this.pairedMset = qrHit.mset;
-          this._setQrScanning(false);
-          this._refreshSessionLabels();
-          this.client.connect(this.pairedRoom, this.pairedMset);
-          if (qrHit.calibPose) {
-            this.client.sendCalibration(qrHit.calibPose.pos);
-            this._showToast(
-              `接続＆初期キャリブレーション完了 (Z=${Math.round(qrHit.calibPose.pos.z)}mm)`
-            );
-          } else {
-            this._showToast(`Room ${this.pairedRoom.toUpperCase()} に接続中...`);
-          }
-        }
-      }
+      const xrFallback = this.webxr.active ? this.webxr.getFallbackPose() : null;
 
-      // 2. Hybrid 3D pose tracking (Layer A ArUco -> Layer B WebXR / Flow+IMU)
-      const result = this.tracker.processFrame(imageData, now);
-      this.lastResult = result;
-
-      // 3. Stream pose to Display over P2P WebRTC DataChannel (~60Hz max)
-      if (this.pairedRoom && result && result.pos && now - this._lastPoseSendMs >= 14) {
-        this._lastPoseSendMs = now;
-        this.client.sendPose({
-          x: result.pos.x,
-          y: result.pos.y,
-          z: result.pos.z,
-          mode: result.mode,
-          markerCount: result.markerCount,
-          confidence: result.confidence,
-        });
-      }
-
-      // 4. Update Preview-only HUD overlay & debug numbers
-      this._updateTrackingIndicator(result);
-      this._drawPreviewHud(result, targetW, targetH);
-      this._updateDebugPanel(result);
+      this.workerBusy = true;
+      this.worker.postMessage(
+        {
+          type: 'frame',
+          buffer,
+          width: targetW,
+          height: targetH,
+          qrScanning: this.qrScanning,
+          baseHref: window.location.href,
+          nowMs: now,
+          xrFallback,
+        },
+        [buffer] // Zero-copy transfer to worker
+      );
     };
 
-    this._rafId = requestAnimationFrame(process);
+    this._rafId = requestAnimationFrame(pump);
   }
 
   _updateTrackingIndicator(result) {
@@ -574,10 +653,6 @@ export class CameraApp {
     }
   }
 
-  /**
-   * Renders preview-only visual aids (ArUco bounding quads, crop-zoom frame, QR reticle).
-   * Completely separate from CleanCanvasRecorder so recordings stay 100% clean.
-   */
   _drawPreviewHud(result, visionW, visionH) {
     const canvas = this.els.hudCanvas;
     const ctx = canvas.getContext('2d');
@@ -588,7 +663,6 @@ export class CameraApp {
     const video = this.els.video;
     if (!video.videoWidth || !video.videoHeight) return;
 
-    // Map visionCanvas coordinates onto object-fit: cover preview viewport
     const videoAspect = video.videoWidth / video.videoHeight;
     const canvasAspect = cw / ch;
     let drawW, drawH, offsetX, offsetY;
@@ -604,15 +678,14 @@ export class CameraApp {
       offsetY = (ch - drawH) * 0.5;
     }
 
-    const sx = drawW / visionW;
-    const sy = drawH / visionH;
+    const sx = drawW / Math.max(1, visionW);
+    const sy = drawH / Math.max(1, visionH);
 
-    // Draw detected session ArUco markers
     if (this.showMarkerBoxes && result?.markers?.length) {
-      ctx.lineWidth = Math.max(2, cw * 0.003);
+      ctx.lineWidth = 2;
       ctx.strokeStyle = '#22c55e';
       ctx.fillStyle = 'rgba(34, 197, 94, 0.14)';
-      ctx.font = `600 ${Math.max(12, Math.round(cw * 0.014))}px ui-monospace, monospace`;
+      ctx.font = '600 12px ui-monospace, monospace';
 
       for (const m of result.markers) {
         const pts = m.corners;
@@ -626,14 +699,13 @@ export class CameraApp {
         ctx.stroke();
 
         const lx = offsetX + pts[0].x * sx;
-        const ly = offsetY + pts[0].y * sy - 6;
+        const ly = offsetY + pts[0].y * sy - 5;
         ctx.fillStyle = '#22c55e';
         ctx.fillText(`#${m.id}`, lx, ly);
         ctx.fillStyle = 'rgba(34, 197, 94, 0.14)';
       }
     }
 
-    // Draw clean recording crop-guide rectangle when cropZoom > 1.0
     const cropZoom = CROP_PRESETS[this.cropIndex];
     if (cropZoom > 1.0) {
       const boxW = drawW / cropZoom;
@@ -642,14 +714,13 @@ export class CameraApp {
       const by = offsetY + (drawH - boxH) * 0.5;
 
       ctx.save();
-      ctx.strokeStyle = 'rgba(245, 158, 11, 0.75)';
-      ctx.lineWidth = Math.max(1.5, cw * 0.002);
+      ctx.strokeStyle = 'rgba(245, 158, 11, 0.78)';
+      ctx.lineWidth = 1.5;
       ctx.setLineDash([8, 6]);
       ctx.strokeRect(bx, by, boxW, boxH);
       ctx.restore();
     }
 
-    // Draw QR scanner reticle when scanning
     if (this.qrScanning) {
       const size = Math.min(cw, ch) * 0.56;
       const rx = (cw - size) * 0.5;
@@ -657,15 +728,11 @@ export class CameraApp {
       const len = size * 0.14;
 
       ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = Math.max(3, cw * 0.004);
+      ctx.lineWidth = 3;
       ctx.beginPath();
-      // TL
       ctx.moveTo(rx, ry + len); ctx.lineTo(rx, ry); ctx.lineTo(rx + len, ry);
-      // TR
       ctx.moveTo(rx + size - len, ry); ctx.lineTo(rx + size, ry); ctx.lineTo(rx + size, ry + len);
-      // BR
       ctx.moveTo(rx + size, ry + size - len); ctx.lineTo(rx + size, ry + size); ctx.lineTo(rx + size - len, ry + size);
-      // BL
       ctx.moveTo(rx + len, ry + size); ctx.lineTo(rx, ry + size); ctx.lineTo(rx, ry + size - len);
       ctx.stroke();
     }
@@ -727,7 +794,6 @@ export class CameraApp {
     const mb = (clip.sizeBytes / (1024 * 1024)).toFixed(2);
     this.els.reviewMeta.textContent = `${clip.ext.toUpperCase()} · ${sec}s · ${mb} MB`;
 
-    // Show Web Share button when device supports native file sharing (great for iOS Photos!)
     const canShareFiles =
       typeof navigator.canShare === 'function' &&
       typeof File !== 'undefined' &&
@@ -785,8 +851,10 @@ export class CameraApp {
     if (this._rafId !== null) cancelAnimationFrame(this._rafId);
     clearInterval(this._recTimerInterval);
     clearTimeout(this._toastTimer);
+    this.worker?.terminate();
     this.recorder?.destroy();
-    this.tracker?.destroy();
+    this.imuBridge?.stopImu();
+    this.webxr?.stop();
     this.client?.destroy();
     if (this.stream) {
       this.stream.getTracks().forEach((t) => t.stop());

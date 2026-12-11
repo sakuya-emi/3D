@@ -57,6 +57,10 @@ function jsAruco2EsmPlugin() {
 export default defineConfig({
   base: './',
   plugins: [jsAruco2EsmPlugin()],
+  worker: {
+    format: 'es',
+    plugins: () => [jsAruco2EsmPlugin()],
+  },
   optimizeDeps: {
     exclude: ['js-aruco2'],
   },
