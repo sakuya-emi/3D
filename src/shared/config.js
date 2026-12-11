@@ -71,11 +71,12 @@ export const DEFAULT_DISPLAY_SETTINGS = {
   presetId: 'iphone-std',
   customShortMm: 65.0,
   customLongMm: 140.0,
-  markerSizeMm: 12.0,      // Outer SVG size including white quiet zone (black square = 0.75 * markerSizeMm)
+  markerSizeMm: 14.5,      // Outer SVG size including white quiet zone (black square = 0.75 * markerSizeMm)
   markerMarginMm: 2.5,     // Inset from viewport edges
-  markerContrast: 0.92,    // 0.35..1.0 opacity/contrast for subtle vs high-reliability tracking
+  markerContrast: 0.95,    // 0.35..1.0 opacity/contrast for subtle vs high-reliability tracking
   markersVisible: true,
-  scenePreset: 'gyro',     // 'gyro' | 'terrarium' | 'custom'
+  scenePreset: 'diorama',  // 'diorama' | 'gyro' | 'terrarium' | 'custom'
+  parallaxGain: 1.0,       // 0.6..1.6 (1.0 = exact physical Kooima projection)
 };
 
 export const DEFAULT_CAMERA_POSE = {

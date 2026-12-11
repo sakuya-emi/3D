@@ -15,10 +15,10 @@ import { estimateIntrinsics, estimatePoseFromQR, solvePlanarPnP } from './pnpSol
 import { OpticalFlowImuTracker } from './opticalFlowImu.js';
 
 const detector = createArucoDetector(1);
-const smoother = new PoseSmoother({ minCutoff: 1.5, beta: 0.0045, dCutoff: 1.0 });
+const smoother = new PoseSmoother();
 const flowImu = new OpticalFlowImuTracker();
 
-let focalScale = 0.85;
+let focalScale = 0.78;
 let zoom = 1.0;
 let displayConfig = {
   widthMm: 64.5,

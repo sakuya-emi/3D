@@ -22,7 +22,7 @@ import { WakeLockManager } from '../shared/wakelock.js';
 import { OffAxisDisplayScene } from './offAxisScene.js';
 import { MarkerOverlay } from './markerOverlay.js';
 
-const STORAGE_KEY = 'spatial-window-display-settings-v1';
+const STORAGE_KEY = 'spatial-window-display-settings-v2';
 
 export class DisplayApp {
   constructor(rootEl) {
@@ -46,6 +46,8 @@ export class DisplayApp {
     this._bindElements();
 
     this.scene3d = new OffAxisDisplayScene(this.els.canvas);
+    this.scene3d.setScenePreset(this.settings.scenePreset || 'diorama');
+    this.scene3d.setParallaxGain(this.settings.parallaxGain ?? 1.0);
     this.markerOverlay = new MarkerOverlay(this.els.markerLayer);
     this.wakeLock = new WakeLockManager((active) => {
       this.els.wakeBadge.textContent = active ? 'WakeLock ON' : 'WakeLock OFF';
@@ -232,12 +234,19 @@ export class DisplayApp {
             <hr class="divider" />
 
             <div class="form-group">
-              <label for="select-scene">3Dシーン</label>
+              <label for="select-scene">3Dシーン（静止・固定）</label>
               <select id="select-scene">
-                <option value="gyro" ${this.settings.scenePreset === 'gyro' ? 'selected' : ''}>Kinetic Gyro（飛び出しオーブ付）</option>
-                <option value="terrarium" ${this.settings.scenePreset === 'terrarium' ? 'selected' : ''}>Layered Depth Monoliths</option>
+                <option value="diorama" ${this.settings.scenePreset === 'diorama' ? 'selected' : ''}>Spatial Targets（奥行き・飛び出し強調）</option>
+                <option value="gyro" ${this.settings.scenePreset === 'gyro' ? 'selected' : ''}>Kinetic Gyro（静止）</option>
+                <option value="terrarium" ${this.settings.scenePreset === 'terrarium' ? 'selected' : ''}>Layered Depth Monoliths（静止）</option>
                 <option value="custom" ${this.settings.scenePreset === 'custom' ? 'selected' : ''}>カスタム GLB / GLTF</option>
               </select>
+            </div>
+
+            <div class="form-group">
+              <label for="range-parallax-gain">奥行き・視差ゲイン: <span id="val-parallax-gain" class="mono">${Number(this.settings.parallaxGain ?? 1.0).toFixed(2)}×</span></label>
+              <input type="range" id="range-parallax-gain" min="0.6" max="1.6" step="0.05" value="${Number(this.settings.parallaxGain ?? 1.0)}" />
+              <span class="field-hint">1.00× が物理実寸。上げると手前・奥の立体感がさらに強まります。</span>
             </div>
 
             <div class="form-group">
@@ -336,6 +345,8 @@ export class DisplayApp {
       inputShortMm: q('input-short-mm'),
       inputLongMm: q('input-long-mm'),
       selectScene: q('select-scene'),
+      rangeParallaxGain: q('range-parallax-gain'),
+      valParallaxGain: q('val-parallax-gain'),
       inputGlbFile: q('input-glb-file'),
       glbStatus: q('glb-status'),
       toggleMarkers: q('toggle-markers'),
@@ -446,6 +457,14 @@ export class DisplayApp {
       this.settings.scenePreset = e.target.value;
       this._saveSettings();
       this.scene3d.setScenePreset(this.settings.scenePreset);
+    });
+
+    this.els.rangeParallaxGain.addEventListener('input', (e) => {
+      const val = Number(e.target.value);
+      this.settings.parallaxGain = val;
+      this.els.valParallaxGain.textContent = `${val.toFixed(2)}×`;
+      this._saveSettings();
+      this.scene3d.setParallaxGain(val);
     });
 
     this.els.inputGlbFile.addEventListener('change', async (e) => {

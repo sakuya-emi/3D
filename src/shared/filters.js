@@ -67,10 +67,10 @@ export class OneEuroFilter {
 }
 
 export class PoseSmoother {
-  constructor({ minCutoff = 1.4, beta = 0.0045, dCutoff = 1.0 } = {}) {
+  constructor({ minCutoff = 1.05, beta = 0.0085, dCutoff = 1.2 } = {}) {
     this.fx = new OneEuroFilter({ minCutoff, beta, dCutoff });
     this.fy = new OneEuroFilter({ minCutoff, beta, dCutoff });
-    this.fz = new OneEuroFilter({ minCutoff: minCutoff * 0.9, beta: beta * 0.8, dCutoff });
+    this.fz = new OneEuroFilter({ minCutoff: minCutoff * 0.55, beta: beta * 0.5, dCutoff });
     this.blendStartMs = 0;
     this.blendDurationMs = 280;
     this.blendFrom = null;

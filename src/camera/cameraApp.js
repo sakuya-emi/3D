@@ -27,7 +27,7 @@ export class CameraApp {
     this.showMarkerBoxes = true;
     this.debugOpen = false;
     this.cropIndex = 0;
-    this.visionWidth = 448; // Fast & crisp default for 4x4 ArUco on mobile
+    this.visionMaxDim = 540; // Caps longest side (540x304 landscape or 304x540 portrait)
     this.latestRecording = null;
 
     // Offscreen downscale canvas for worker input
@@ -263,16 +263,16 @@ export class CameraApp {
           </div>
           <div class="debug-controls">
             <label class="debug-slider-label">
-              <span>解析解像度（軽量化）</span>
+              <span>解析解像度（長辺上限）</span>
               <select id="select-vision-res" class="debug-select">
-                <option value="360">超軽量 (360px)</option>
-                <option value="448" selected>標準・高速 (448px)</option>
-                <option value="600">遠距離・高精度 (600px)</option>
+                <option value="420">超軽量 (420px)</option>
+                <option value="540" selected>標準・バランス (540px)</option>
+                <option value="680">遠距離・高精度 (680px)</option>
               </select>
             </label>
             <label class="debug-slider-label">
-              <span>焦点距離補正: <strong id="val-focal" class="mono">0.85x</strong></span>
-              <input type="range" id="range-focal" min="0.60" max="1.35" step="0.02" value="0.85" />
+              <span>焦点距離補正: <strong id="val-focal" class="mono">0.78x</strong></span>
+              <input type="range" id="range-focal" min="0.55" max="1.30" step="0.02" value="0.78" />
             </label>
             <label class="toggle-row-sm">
               <span>プレビューにマーカー枠を表示</span>
@@ -420,7 +420,7 @@ export class CameraApp {
     });
 
     this.els.selectVisionRes.addEventListener('change', (e) => {
-      this.visionWidth = Number(e.target.value) || 448;
+      this.visionMaxDim = Number(e.target.value) || 540;
     });
 
     this.els.rangeFocal.addEventListener('input', (e) => {
@@ -604,8 +604,10 @@ export class CameraApp {
       if (video.currentTime === this.lastVideoTime) return;
       this.lastVideoTime = video.currentTime;
 
-      const targetW = Math.min(this.visionWidth, video.videoWidth);
-      const targetH = Math.round((targetW * video.videoHeight) / video.videoWidth);
+      const maxSide = Math.max(video.videoWidth, video.videoHeight);
+      const downScale = Math.min(1, this.visionMaxDim / maxSide);
+      const targetW = Math.max(160, Math.round(video.videoWidth * downScale));
+      const targetH = Math.max(160, Math.round(video.videoHeight * downScale));
       if (this.visionCanvas.width !== targetW || this.visionCanvas.height !== targetH) {
         this.visionCanvas.width = targetW;
         this.visionCanvas.height = targetH;

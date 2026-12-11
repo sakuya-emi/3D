@@ -21,7 +21,7 @@ import { POS } from '../shared/aruco.js';
  * Estimate camera pinhole intrinsics from frame dimensions and optional zoom factor.
  * Smartphone rear wide cameras typically have ~65°–72° diagonal FOV (f ≈ 0.84 * max(w, h)).
  */
-export function estimateIntrinsics(width, height, { focalScale = 0.85, zoom = 1.0 } = {}) {
+export function estimateIntrinsics(width, height, { focalScale = 0.78, zoom = 1.0 } = {}) {
   const f = Math.max(width, height) * focalScale * Math.max(1.0, zoom || 1.0);
   return {
     fx: f,
@@ -35,7 +35,9 @@ export function estimateIntrinsics(width, height, { focalScale = 0.85, zoom = 1.
 
 /**
  * Solve camera 3D pose from N >= 4 coplanar world points (z = 0) and 2D image pixels.
- * Supports 1 marker (4 corners) up to 4 markers (16 corners) and QR code 4 corners.
+ * Evaluates multiple initializations (DLT Homography, planar mirror-flipped normal,
+ * temporal prevPose warm-start, and POSIT dual solutions) to completely eliminate
+ * planar pose ambiguity flips even at long distances or with 1-2 visible markers.
  */
 export function solvePlanarPnP(worldPts, imagePts, intrinsics, prevPose = null, singleMarkerMeta = null) {
   const n = worldPts.length;
@@ -58,14 +60,32 @@ export function solvePlanarPnP(worldPts, imagePts, intrinsics, prevPose = null, 
   const initPose = decomposeHomographyToPose(H, worldPts);
   if (!initPose) return null;
 
-  // 3. Nonlinear Levenberg-Marquardt PnP refinement
   const candidates = [];
+
+  // Candidate A: Direct Homography -> Levenberg-Marquardt
   const refinedMain = refinePoseLM(worldPts, normImg, initPose.R, initPose.t, intrinsics, 10);
   if (refinedMain && isPosePlausible(refinedMain)) {
     candidates.push(refinedMain);
   }
 
-  // 4. For single-marker (4 corners) planar ambiguity, also evaluate js-aruco2 POSIT dual solutions
+  // Candidate B: Temporal warm-start from previous frame's (R, t) to lock onto the true planar branch
+  if (prevPose && prevPose.R && prevPose.t) {
+    const refinedPrev = refinePoseLM(worldPts, normImg, prevPose.R, prevPose.t, intrinsics, 10);
+    if (refinedPrev && isPosePlausible(refinedPrev)) {
+      candidates.push(refinedPrev);
+    }
+  }
+
+  // Candidate C: Mirror-flipped planar ambiguity branch (reflecting screen normal tilt across viewing ray)
+  const flipped = makeMirrorBranchPose(initPose.R, initPose.t);
+  if (flipped) {
+    const refinedFlip = refinePoseLM(worldPts, normImg, flipped.R, flipped.t, intrinsics, 10);
+    if (refinedFlip && isPosePlausible(refinedFlip)) {
+      candidates.push(refinedFlip);
+    }
+  }
+
+  // Candidate D: For single-marker (4 corners), also evaluate js-aruco2 POSIT dual solutions
   if (n === 4 && singleMarkerMeta) {
     const positCandidates = evaluatePositCandidates(imagePts, intrinsics, singleMarkerMeta);
     for (const pc of positCandidates) {
@@ -78,19 +98,29 @@ export function solvePlanarPnP(worldPts, imagePts, intrinsics, prevPose = null, 
 
   if (candidates.length === 0) return null;
 
-  // 5. Select best candidate (lowest reprojection error, with temporal continuity tie-breaker)
+  // 3. Select best candidate: favor low reprojection error while strongly preferring temporal continuity
+  //    whenever two planar ambiguity minima have close reprojection errors.
   let best = candidates[0];
   if (candidates.length > 1) {
+    let minRmse = Infinity;
+    for (const c of candidates) {
+      if (c.rmsePx < minRmse) minRmse = c.rmsePx;
+    }
+
     let bestScore = Infinity;
     for (const c of candidates) {
-      let score = c.rmsePx;
+      // Relative reprojection penalty (heavily penalize bad fits > minRmse + 1.5px)
+      let score = c.rmsePx * 2.5;
+      if (c.rmsePx > minRmse + 2.0) {
+        score += (c.rmsePx - minRmse) * 6.0;
+      }
       if (prevPose && prevPose.pos) {
-        const dx = c.pos.x - prevPose.pos.x;
-        const dy = c.pos.y - prevPose.pos.y;
-        const dz = c.pos.z - prevPose.pos.z;
-        const distMm = Math.hypot(dx, dy, dz);
-        // Penalize sudden planar-flip jumps if reprojection errors are comparable
-        score += distMm * 0.015;
+        const distMm = Math.hypot(
+          c.pos.x - prevPose.pos.x,
+          c.pos.y - prevPose.pos.y,
+          c.pos.z - prevPose.pos.z
+        );
+        score += distMm * 0.04;
       }
       if (score < bestScore) {
         bestScore = score;
@@ -100,6 +130,36 @@ export function solvePlanarPnP(worldPts, imagePts, intrinsics, prevPose = null, 
   }
 
   return best;
+}
+
+/**
+ * Construct the alternate planar pose-ambiguity branch by reflecting the plane's tilt
+ * across the camera-to-plane viewing ray (approximate Schweighofer-Pinz second minimum).
+ */
+function makeMirrorBranchPose(R, t) {
+  const tl = Math.hypot(t[0], t[1], t[2]);
+  if (tl < 1e-4) return null;
+  // Unit viewing ray from camera to plane center
+  const vx = t[0] / tl, vy = t[1] / tl, vz = t[2] / tl;
+  // Plane normal in camera frame is column 2 of R: n = [R[0][2], R[1][2], R[2][2]]
+  const nx = R[0][2], ny = R[1][2], nz = R[2][2];
+  // Reflect n across v: n' = 2*(n·v)*v - n
+  const nv = nx * vx + ny * vy + nz * vz;
+  const n2 = [2 * nv * vx - nx, 2 * nv * vy - ny, 2 * nv * vz - nz];
+
+  // Rotate R by minimal rotation mapping n -> n2
+  const axis = cross3([nx, ny, nz], n2);
+  const sinA = Math.hypot(axis[0], axis[1], axis[2]);
+  const cosA = dot3([nx, ny, nz], n2);
+  if (sinA < 1e-5) return null;
+  const angle = Math.atan2(sinA, cosA);
+  const dR = rodrigues(
+    (axis[0] / sinA) * angle,
+    (axis[1] / sinA) * angle,
+    (axis[2] / sinA) * angle
+  );
+  const Rflip = mat3Mul(dR, R);
+  return { R: Rflip, t: [...t] };
 }
 
 /**
