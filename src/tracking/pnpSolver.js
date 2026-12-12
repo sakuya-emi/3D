@@ -18,19 +18,34 @@
 import { POS } from '../shared/aruco.js';
 
 /**
- * Estimate camera pinhole intrinsics from frame dimensions and optional zoom factor.
- * Smartphone rear wide cameras typically have ~65°–72° diagonal FOV (f ≈ 0.84 * max(w, h)).
+ * Estimate camera pinhole intrinsics from frame dimensions, focal scale, hardware zoom,
+ * and radial undistortion coefficient `k1` (> 0 corrects barrel/fisheye distortion).
  */
-export function estimateIntrinsics(width, height, { focalScale = 0.78, zoom = 1.0 } = {}) {
+export function estimateIntrinsics(width, height, { focalScale = 0.78, zoom = 1.0, k1 = 0.06 } = {}) {
   const f = Math.max(width, height) * focalScale * Math.max(1.0, zoom || 1.0);
   return {
     fx: f,
     fy: f,
     cx: width * 0.5,
     cy: height * 0.5,
+    k1: Number.isFinite(k1) ? k1 : 0,
     width,
     height,
   };
+}
+
+/**
+ * Undistort a normalized image point (xd, yd) using radial polynomial model.
+ * Positive k1 pushes fisheye/barrel-compressed edge pixels outward toward ideal pinhole rays.
+ */
+export function undistortNormalized(xd, yd, k1 = 0) {
+  if (!k1 || Math.abs(k1) < 1e-5) {
+    return { x: xd, y: yd };
+  }
+  const r2 = xd * xd + yd * yd;
+  const k2 = k1 > 0 ? 0.22 * k1 * k1 : 0;
+  const factor = Math.max(0.55, Math.min(2.2, 1 + k1 * r2 + k2 * r2 * r2));
+  return { x: xd * factor, y: yd * factor };
 }
 
 /**
@@ -43,12 +58,19 @@ export function solvePlanarPnP(worldPts, imagePts, intrinsics, prevPose = null, 
   const n = worldPts.length;
   if (n < 4 || imagePts.length !== n) return null;
 
-  // Normalize image points to pinhole camera plane (x_c/z_c, y_c/z_c)
+  const k1 = intrinsics.k1 || 0;
+
+  // Normalize & radially undistort image points to ideal pinhole plane (x_c/z_c, y_c/z_c)
   const normImg = new Array(n);
+  const undistortedPx = new Array(n);
   for (let i = 0; i < n; i++) {
-    normImg[i] = {
-      x: (imagePts[i].x - intrinsics.cx) / intrinsics.fx,
-      y: (imagePts[i].y - intrinsics.cy) / intrinsics.fy,
+    const xd = (imagePts[i].x - intrinsics.cx) / intrinsics.fx;
+    const yd = (imagePts[i].y - intrinsics.cy) / intrinsics.fy;
+    const u = undistortNormalized(xd, yd, k1);
+    normImg[i] = u;
+    undistortedPx[i] = {
+      x: intrinsics.cx + u.x * intrinsics.fx,
+      y: intrinsics.cy + u.y * intrinsics.fy,
     };
   }
 
@@ -87,7 +109,7 @@ export function solvePlanarPnP(worldPts, imagePts, intrinsics, prevPose = null, 
 
   // Candidate D: For single-marker (4 corners), also evaluate js-aruco2 POSIT dual solutions
   if (n === 4 && singleMarkerMeta) {
-    const positCandidates = evaluatePositCandidates(imagePts, intrinsics, singleMarkerMeta);
+    const positCandidates = evaluatePositCandidates(undistortedPx, intrinsics, singleMarkerMeta);
     for (const pc of positCandidates) {
       const refined = refinePoseLM(worldPts, normImg, pc.R, pc.t, intrinsics, 8);
       if (refined && isPosePlausible(refined)) {
@@ -109,7 +131,6 @@ export function solvePlanarPnP(worldPts, imagePts, intrinsics, prevPose = null, 
 
     let bestScore = Infinity;
     for (const c of candidates) {
-      // Relative reprojection penalty (heavily penalize bad fits > minRmse + 1.5px)
       let score = c.rmsePx * 2.5;
       if (c.rmsePx > minRmse + 2.0) {
         score += (c.rmsePx - minRmse) * 6.0;
@@ -129,6 +150,8 @@ export function solvePlanarPnP(worldPts, imagePts, intrinsics, prevPose = null, 
     }
   }
 
+  best.yawDeg = (Math.atan2(best.pos.x, Math.max(1, best.pos.z)) * 180) / Math.PI;
+  best.pitchDeg = (Math.atan2(best.pos.y, Math.max(1, best.pos.z)) * 180) / Math.PI;
   return best;
 }
 

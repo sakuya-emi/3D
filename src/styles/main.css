@@ -465,6 +465,84 @@ select {
   color: var(--text-muted);
 }
 
+.optics-panel {
+  position: fixed;
+  right: max(12px, env(safe-area-inset-right));
+  left: max(12px, env(safe-area-inset-left));
+  top: calc(max(12px, env(safe-area-inset-top)) + 48px);
+  max-width: 340px;
+  margin-left: auto;
+  padding: 13px 14px;
+  border-radius: var(--radius-md);
+  background: rgba(10, 14, 22, 0.93);
+  border: 1px solid var(--border-strong);
+  z-index: 41;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  font-size: 0.76rem;
+}
+
+.calib-meter {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+
+.meter-cell {
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.meter-k {
+  font-size: 0.6rem;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.meter-cell strong {
+  font-size: 0.84rem;
+}
+
+.preset-chips {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+
+.preset-chip {
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 0.74rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.preset-chip.active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.6);
+  color: #bae6fd;
+}
+
+.optics-sliders {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.optics-sliders input[type='range'] {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
 /* =========================================================
    Display Mode
    ========================================================= */

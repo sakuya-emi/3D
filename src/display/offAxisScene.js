@@ -18,6 +18,8 @@ export class OffAxisDisplayScene {
     this.widthMm = 64.5;
     this.heightMm = 139.5;
     this.parallaxGain = 1.0;
+    this.zScale = 1.0;
+    this.minZMm = 130;
 
     // Eye pose in mm (target vs smoothly rendered at display refresh rate)
     this.targetEyeMm = { x: 0, y: 0, z: 380 };
@@ -598,6 +600,11 @@ export class OffAxisDisplayScene {
     this.parallaxGain = Math.max(0.5, Math.min(2.0, Number(gain) || 1.0));
   }
 
+  setCloseUpCorrection({ zScale, minZMm } = {}) {
+    if (zScale != null) this.zScale = Math.max(0.6, Math.min(2.2, Number(zScale) || 1.0));
+    if (minZMm != null) this.minZMm = Math.max(60, Math.min(350, Number(minZMm) || 130));
+  }
+
   setScenePreset(preset) {
     this.scenePreset = preset;
     this.contentGroup.clear();
@@ -694,7 +701,8 @@ export class OffAxisDisplayScene {
 
     const ex = (this.renderEyeMm.x / 1000) * this.parallaxGain;
     const ey = (this.renderEyeMm.y / 1000) * this.parallaxGain;
-    const ez = Math.max(0.06, this.renderEyeMm.z / 1000);
+    const scaledZMm = Math.max(this.minZMm, this.renderEyeMm.z * this.zScale);
+    const ez = Math.max(0.06, scaledZMm / 1000);
 
     // Camera stays strictly parallel to the physical screen plane (looking along -Z)
     this.camera.position.set(ex, ey, ez);

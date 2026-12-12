@@ -48,6 +48,10 @@ export class DisplayApp {
     this.scene3d = new OffAxisDisplayScene(this.els.canvas);
     this.scene3d.setScenePreset(this.settings.scenePreset || 'diorama');
     this.scene3d.setParallaxGain(this.settings.parallaxGain ?? 1.0);
+    this.scene3d.setCloseUpCorrection({
+      zScale: this.settings.zScale ?? 1.0,
+      minZMm: this.settings.minZMm ?? 130,
+    });
     this.markerOverlay = new MarkerOverlay(this.els.markerLayer);
     this.wakeLock = new WakeLockManager((active) => {
       this.els.wakeBadge.textContent = active ? 'WakeLock ON' : 'WakeLock OFF';
@@ -250,6 +254,17 @@ export class DisplayApp {
             </div>
 
             <div class="form-group">
+              <label for="range-z-scale">近距離の魚眼軽減（距離倍率）: <span id="val-z-scale" class="mono">${Number(this.settings.zScale ?? 1.0).toFixed(2)}×</span></label>
+              <input type="range" id="range-z-scale" min="0.7" max="2.0" step="0.05" value="${Number(this.settings.zScale ?? 1.0)}" />
+              <span class="field-hint">近くで撮って画面が魚眼っぽく伸びる場合は 1.2×〜1.5× に上げてください。</span>
+            </div>
+
+            <div class="form-group">
+              <label for="range-min-z">最小仮想距離 (Min Z): <span id="val-min-z" class="mono">${Math.round(this.settings.minZMm ?? 130)} mm</span></label>
+              <input type="range" id="range-min-z" min="80" max="280" step="10" value="${Math.round(this.settings.minZMm ?? 130)}" />
+            </div>
+
+            <div class="form-group">
               <label class="file-drop-label" for="input-glb-file" id="glb-drop-zone">
                 <span>.glb / .gltf モデルを読み込む（ドロップ可）</span>
                 <input type="file" id="input-glb-file" accept=".glb,.gltf" hidden />
@@ -347,6 +362,10 @@ export class DisplayApp {
       selectScene: q('select-scene'),
       rangeParallaxGain: q('range-parallax-gain'),
       valParallaxGain: q('val-parallax-gain'),
+      rangeZScale: q('range-z-scale'),
+      valZScale: q('val-z-scale'),
+      rangeMinZ: q('range-min-z'),
+      valMinZ: q('val-min-z'),
       inputGlbFile: q('input-glb-file'),
       glbStatus: q('glb-status'),
       toggleMarkers: q('toggle-markers'),
@@ -465,6 +484,22 @@ export class DisplayApp {
       this.els.valParallaxGain.textContent = `${val.toFixed(2)}×`;
       this._saveSettings();
       this.scene3d.setParallaxGain(val);
+    });
+
+    this.els.rangeZScale.addEventListener('input', (e) => {
+      const val = Number(e.target.value);
+      this.settings.zScale = val;
+      this.els.valZScale.textContent = `${val.toFixed(2)}×`;
+      this._saveSettings();
+      this.scene3d.setCloseUpCorrection({ zScale: val });
+    });
+
+    this.els.rangeMinZ.addEventListener('input', (e) => {
+      const val = Number(e.target.value);
+      this.settings.minZMm = val;
+      this.els.valMinZ.textContent = `${Math.round(val)} mm`;
+      this._saveSettings();
+      this.scene3d.setCloseUpCorrection({ minZMm: val });
     });
 
     this.els.inputGlbFile.addEventListener('change', async (e) => {

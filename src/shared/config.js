@@ -77,7 +77,16 @@ export const DEFAULT_DISPLAY_SETTINGS = {
   markersVisible: true,
   scenePreset: 'diorama',  // 'diorama' | 'gyro' | 'terrarium' | 'custom'
   parallaxGain: 1.0,       // 0.6..1.6 (1.0 = exact physical Kooima projection)
+  zScale: 1.0,             // 0.6..2.0 virtual distance scale (>1 reduces close-up fisheye stretch)
+  minZMm: 130,             // 70..300 minimum virtual eye distance (mm) to prevent extreme close-up warp
 };
+
+export const CAMERA_LENS_PRESETS = [
+  { id: 'std', label: '標準 1×', focalScale: 0.78, k1: 0.06 },
+  { id: 'wide', label: '広角・近距離', focalScale: 0.68, k1: 0.16 },
+  { id: 'macro', label: '超広角 0.5×', focalScale: 0.52, k1: 0.30 },
+  { id: 'tele', label: '望遠 2×', focalScale: 1.38, k1: 0.00 },
+];
 
 export const DEFAULT_CAMERA_POSE = {
   x: 0,

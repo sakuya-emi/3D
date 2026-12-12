@@ -1,19 +1,27 @@
 /**
- * Camera Mode Controller (High-Performance Web Worker Architecture):
- * - Offloads ArUco detection, jsQR scanning, Planar PnP, and Optical Flow to visionWorker.js
- *   using zero-copy Transferable pixel buffers so the main thread stays responsive at 60 FPS.
- * - Sends a new frame to the worker ONLY when idle AND when a fresh video frame has arrived.
- * - iOS-compliant start gesture requesting getUserMedia (environment) + DeviceMotion/Orientation.
+ * Camera Mode Controller (High-Performance Web Worker + Live Optical Lens Calibration):
+ * - Offloads ArUco detection, jsQR scanning, Planar PnP (with radial k1 fisheye undistortion),
+ *   and Optical Flow to visionWorker.js via zero-copy Transferable pixel buffers.
+ * - Includes a 1-tap Optical/Fisheye Calibration Panel (Lens presets, k1 undistortion slider,
+ *   focal scale slider, hardware optical zoom slider when supported, and live Yaw/Pitch/RMSE meter).
  * - Records clean footage via CleanCanvasRecorder (preview HUD never burned into video).
  */
 
-import { getMarkerIdsForSet } from '../shared/config.js';
+import { CAMERA_LENS_PRESETS, getMarkerIdsForSet } from '../shared/config.js';
 import { CameraPeerClient } from '../shared/protocol.js';
 import { OpticalFlowImuTracker } from '../tracking/opticalFlowImu.js';
 import { WebXRAnchorTracker } from '../tracking/webxrTracker.js';
 import { CleanCanvasRecorder } from './recorder.js';
 
 const CROP_PRESETS = [1.0, 1.15, 1.25, 1.38];
+const CAM_OPTICS_KEY = 'spatial-window-camera-optics-v1';
+
+const DEFAULT_OPTICS = {
+  presetId: 'std',
+  focalScale: 0.78,
+  k1: 0.06,
+  hwZoom: 1.0,
+};
 
 export class CameraApp {
   constructor(rootEl, initialParams = {}) {
@@ -21,11 +29,16 @@ export class CameraApp {
     this.pairedRoom = initialParams.room ? String(initialParams.room).trim().toLowerCase() : null;
     this.pairedMset = initialParams.mset != null ? Number(initialParams.mset) : 0;
 
+    this.optics = this._loadOptics();
+    this.hwZoomCaps = null; // { min, max, step } if MediaTrack supports hardware zoom
+    this.videoTrack = null;
+
     this.stream = null;
     this.running = false;
     this.qrScanning = !this.pairedRoom;
     this.showMarkerBoxes = true;
     this.debugOpen = false;
+    this.opticsOpen = false;
     this.cropIndex = 0;
     this.visionMaxDim = 540; // Caps longest side (540x304 landscape or 304x540 portrait)
     this.latestRecording = null;
@@ -50,8 +63,8 @@ export class CameraApp {
     this.rttMs = null;
     this.connStatus = 'idle';
     this.lastResult = null;
-    this.lastVisionW = 448;
-    this.lastVisionH = 252;
+    this.lastVisionW = 540;
+    this.lastVisionH = 304;
 
     // Main-thread sensor bridges (DeviceMotion + optional WebXR)
     this.imuBridge = new OpticalFlowImuTracker();
@@ -80,12 +93,40 @@ export class CameraApp {
     this._initPeerClient();
   }
 
+  _loadOptics() {
+    try {
+      const raw = localStorage.getItem(CAM_OPTICS_KEY);
+      if (raw) return { ...DEFAULT_OPTICS, ...JSON.parse(raw) };
+    } catch {
+      // ignore
+    }
+    return { ...DEFAULT_OPTICS };
+  }
+
+  _saveOptics() {
+    try {
+      localStorage.setItem(CAM_OPTICS_KEY, JSON.stringify(this.optics));
+    } catch {
+      // ignore
+    }
+  }
+
+  _pushOpticsToWorker() {
+    this.worker?.postMessage({
+      type: 'params',
+      focalScale: this.optics.focalScale,
+      k1: this.optics.k1,
+      zoom: this.optics.hwZoom,
+    });
+  }
+
   _initWorker() {
     this.worker = new Worker(new URL('../tracking/visionWorker.js', import.meta.url), {
       type: 'module',
     });
 
     this.worker.postMessage({ type: 'config', config: this.initialDisplayConfig });
+    this._pushOpticsToWorker();
 
     this.worker.onmessage = (ev) => {
       const msg = ev.data;
@@ -103,7 +144,6 @@ export class CameraApp {
       this.lastVisionW = msg.width;
       this.lastVisionH = msg.height;
 
-      // Handle QR pairing hit + initial 4-corner calibration
       if (msg.qrHit && this.qrScanning) {
         const qrHit = msg.qrHit;
         this.pairedRoom = qrHit.room;
@@ -126,12 +166,10 @@ export class CameraApp {
       if (!result) return;
       this.lastResult = result;
 
-      // Sync WebXR SLAM anchor whenever Layer A has absolute marker lock
       if (result.mode === 'marker' && result.pos && result.R) {
         this.webxr.syncAnchor(result.pos, result.R);
       }
 
-      // Stream pose over WebRTC P2P DataChannel
       if (this.pairedRoom && result.pos && now - this._lastPoseSendMs >= 16) {
         this._lastPoseSendMs = now;
         this.client.sendPose({
@@ -146,6 +184,7 @@ export class CameraApp {
 
       this._updateTrackingIndicator(result);
       this._drawPreviewHud(result, msg.width, msg.height);
+      this._updateOpticsMeter(result);
       this._updateDebugPanel(result);
     };
   }
@@ -183,6 +222,11 @@ export class CameraApp {
       ? `ペアリング先 Room: <strong>${this.pairedRoom.toUpperCase()}</strong> / ArUco Set #${this.pairedMset}`
       : '起動後、Display端末のQRコードを映すと自動で1対1接続＆初期キャリブレーションを行います。';
 
+    const presetButtons = CAMERA_LENS_PRESETS.map(
+      (p) =>
+        `<button type="button" class="preset-chip ${this.optics.presetId === p.id ? 'active' : ''}" data-lens-preset="${p.id}">${p.label}</button>`
+    ).join('');
+
     this.root.innerHTML = `
       <div class="camera-stage" id="camera-stage">
         <video id="camera-video" class="camera-video" playsinline autoplay muted></video>
@@ -198,7 +242,7 @@ export class CameraApp {
 
             <ul class="gate-checklist">
               <li>Web Worker 非同期処理で滑らかに専用ArUcoマーカーを追跡</li>
-              <li>マーカー消失時は IMU（ジャイロ/加速度）＋オプティカルフローで自動補完</li>
+              <li>近距離の魚眼・広角歪みは「光学調整」からリアルタイム補正可能</li>
               <li>トラッキングHUDは録画映像に焼き込まれません</li>
             </ul>
 
@@ -228,6 +272,7 @@ export class CameraApp {
           </div>
           <div class="topbar-group">
             <button type="button" class="pill-btn hidden" id="btn-webxr">WebXR SLAM</button>
+            <button type="button" class="pill-btn" id="btn-cam-optics">光学調整</button>
             <button type="button" class="pill-btn" id="btn-rescan-qr">QR読取</button>
             <button type="button" class="pill-btn" id="btn-cam-debug">デバッグ</button>
           </div>
@@ -244,6 +289,55 @@ export class CameraApp {
         <!-- Calibration Toast -->
         <div class="toast hidden" id="camera-toast"></div>
 
+        <!-- 1-Tap Optical / Fisheye & Angle Calibration Panel -->
+        <aside class="optics-panel hidden" id="cam-optics-panel" aria-label="レンズ・魚眼歪み調整">
+          <div class="debug-head">
+            <span class="mono">OPTICAL / FISHEYE CALIBRATION</span>
+            <button type="button" class="btn-ghost-sm" id="btn-reset-optics">初期化</button>
+          </div>
+
+          <div class="calib-meter mono">
+            <div class="meter-cell">
+              <span class="meter-k">左右角 YAW</span>
+              <strong id="opt-yaw">--°</strong>
+            </div>
+            <div class="meter-cell">
+              <span class="meter-k">上下角 PITCH</span>
+              <strong id="opt-pitch">--°</strong>
+            </div>
+            <div class="meter-cell">
+              <span class="meter-k">距離 Z</span>
+              <strong id="opt-z">-- mm</strong>
+            </div>
+            <div class="meter-cell">
+              <span class="meter-k">歪み誤差 RMSE</span>
+              <strong id="opt-rmse">-- px</strong>
+            </div>
+          </div>
+
+          <div class="preset-chips" id="lens-preset-chips">${presetButtons}</div>
+
+          <div class="optics-sliders">
+            <label class="debug-slider-label">
+              <span>魚眼・広角歪み補正 (k1): <strong id="val-k1" class="mono">${this.optics.k1.toFixed(2)}</strong></span>
+              <input type="range" id="range-k1" min="-0.20" max="0.55" step="0.01" value="${this.optics.k1}" />
+              <span class="field-hint">近距離で端が丸く歪むときは＋方向へ上げ、RMSE が最小になる値に合わせます。</span>
+            </label>
+
+            <label class="debug-slider-label">
+              <span>画角 / 焦点距離 (Focal): <strong id="val-focal" class="mono">${this.optics.focalScale.toFixed(2)}×</strong></span>
+              <input type="range" id="range-focal" min="0.40" max="1.80" step="0.02" value="${this.optics.focalScale}" />
+              <span class="field-hint">角度が大きく出すぎるときは値を上げ、超広角/マクロ時は下げてください。</span>
+            </label>
+
+            <label class="debug-slider-label hidden" id="hw-zoom-group">
+              <span>カメラ光学ズーム: <strong id="val-hw-zoom" class="mono">${this.optics.hwZoom.toFixed(2)}×</strong></span>
+              <input type="range" id="range-hw-zoom" min="1.0" max="3.0" step="0.1" value="${this.optics.hwZoom}" />
+              <span class="field-hint">1.3×〜2.0× に少しズームすると近距離の魚眼歪みが激減します。</span>
+            </label>
+          </div>
+        </aside>
+
         <!-- Collapsible Debug Panel -->
         <aside class="debug-panel hidden" id="cam-debug-panel">
           <div class="debug-head">
@@ -256,6 +350,7 @@ export class CameraApp {
             <div>MODE</div><div id="cdbg-mode">lost</div>
             <div>MARKERS</div><div id="cdbg-markers">0 / 4</div>
             <div>RMSE</div><div id="cdbg-rmse">-- px</div>
+            <div>YAW / PITCH</div><div id="cdbg-angle">-- / --</div>
             <div>POS X</div><div id="cdbg-x">0.0 mm</div>
             <div>POS Y</div><div id="cdbg-y">0.0 mm</div>
             <div>POS Z</div><div id="cdbg-z">420.0 mm</div>
@@ -269,10 +364,6 @@ export class CameraApp {
                 <option value="540" selected>標準・バランス (540px)</option>
                 <option value="680">遠距離・高精度 (680px)</option>
               </select>
-            </label>
-            <label class="debug-slider-label">
-              <span>焦点距離補正: <strong id="val-focal" class="mono">0.78x</strong></span>
-              <input type="range" id="range-focal" min="0.55" max="1.30" step="0.02" value="0.78" />
             </label>
             <label class="toggle-row-sm">
               <span>プレビューにマーカー枠を表示</span>
@@ -349,11 +440,26 @@ export class CameraApp {
       camConnDot: q('cam-conn-dot'),
       camConnLabel: q('cam-conn-label'),
       btnWebxr: q('btn-webxr'),
+      btnCamOptics: q('btn-cam-optics'),
       btnRescanQr: q('btn-rescan-qr'),
       btnCamDebug: q('btn-cam-debug'),
       qrScanBanner: q('qr-scan-banner'),
       btnCancelQr: q('btn-cancel-qr'),
       toast: q('camera-toast'),
+      opticsPanel: q('cam-optics-panel'),
+      btnResetOptics: q('btn-reset-optics'),
+      presetChips: q('lens-preset-chips'),
+      optYaw: q('opt-yaw'),
+      optPitch: q('opt-pitch'),
+      optZ: q('opt-z'),
+      optRmse: q('opt-rmse'),
+      rangeK1: q('range-k1'),
+      valK1: q('val-k1'),
+      rangeFocal: q('range-focal'),
+      valFocal: q('val-focal'),
+      hwZoomGroup: q('hw-zoom-group'),
+      rangeHwZoom: q('range-hw-zoom'),
+      valHwZoom: q('val-hw-zoom'),
       debugPanel: q('cam-debug-panel'),
       imuBadge: q('imu-badge'),
       cdbgFps: q('cdbg-fps'),
@@ -361,13 +467,12 @@ export class CameraApp {
       cdbgMode: q('cdbg-mode'),
       cdbgMarkers: q('cdbg-markers'),
       cdbgRmse: q('cdbg-rmse'),
+      cdbgAngle: q('cdbg-angle'),
       cdbgX: q('cdbg-x'),
       cdbgY: q('cdbg-y'),
       cdbgZ: q('cdbg-z'),
       cdbgSession: q('cdbg-session'),
       selectVisionRes: q('select-vision-res'),
-      rangeFocal: q('range-focal'),
-      valFocal: q('val-focal'),
       toggleMarkerBoxes: q('toggle-marker-boxes'),
       dock: q('camera-dock'),
       btnCropZoom: q('btn-crop-zoom'),
@@ -389,10 +494,71 @@ export class CameraApp {
   _bindEvents() {
     this.els.btnStartCamera.addEventListener('click', () => this._handleStartGesture());
 
+    this.els.btnCamOptics.addEventListener('click', () => {
+      this.opticsOpen = !this.opticsOpen;
+      if (this.opticsOpen && this.debugOpen) {
+        this.debugOpen = false;
+        this.els.debugPanel.classList.add('hidden');
+        this.els.btnCamDebug.classList.remove('active');
+      }
+      this.els.opticsPanel.classList.toggle('hidden', !this.opticsOpen);
+      this.els.btnCamOptics.classList.toggle('active', this.opticsOpen);
+    });
+
     this.els.btnCamDebug.addEventListener('click', () => {
       this.debugOpen = !this.debugOpen;
+      if (this.debugOpen && this.opticsOpen) {
+        this.opticsOpen = false;
+        this.els.opticsPanel.classList.add('hidden');
+        this.els.btnCamOptics.classList.remove('active');
+      }
       this.els.debugPanel.classList.toggle('hidden', !this.debugOpen);
       this.els.btnCamDebug.classList.toggle('active', this.debugOpen);
+    });
+
+    // Lens preset chips
+    this.els.presetChips.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-lens-preset]');
+      if (!btn) return;
+      const preset = CAMERA_LENS_PRESETS.find((p) => p.id === btn.dataset.lensPreset);
+      if (!preset) return;
+      this.optics.presetId = preset.id;
+      this.optics.focalScale = preset.focalScale;
+      this.optics.k1 = preset.k1;
+      this._syncOpticsUi();
+      this._saveOptics();
+      this._pushOpticsToWorker();
+      this._showToast(`レンズ設定: ${preset.label} (Focal ${preset.focalScale}× / k1 ${preset.k1})`);
+    });
+
+    this.els.btnResetOptics.addEventListener('click', () => {
+      this.optics = { ...DEFAULT_OPTICS };
+      this._syncOpticsUi();
+      this._applyHardwareZoom(1.0);
+      this._saveOptics();
+      this._pushOpticsToWorker();
+      this._showToast('光学補正を初期値にリセットしました');
+    });
+
+    this.els.rangeK1.addEventListener('input', (e) => {
+      this.optics.presetId = 'custom';
+      this.optics.k1 = Number(e.target.value);
+      this._syncOpticsUi();
+      this._saveOptics();
+      this._pushOpticsToWorker();
+    });
+
+    this.els.rangeFocal.addEventListener('input', (e) => {
+      this.optics.presetId = 'custom';
+      this.optics.focalScale = Number(e.target.value);
+      this._syncOpticsUi();
+      this._saveOptics();
+      this._pushOpticsToWorker();
+    });
+
+    this.els.rangeHwZoom.addEventListener('input', (e) => {
+      const z = Number(e.target.value);
+      this._applyHardwareZoom(z);
     });
 
     this.els.btnRescanQr.addEventListener('click', () => {
@@ -421,12 +587,6 @@ export class CameraApp {
 
     this.els.selectVisionRes.addEventListener('change', (e) => {
       this.visionMaxDim = Number(e.target.value) || 540;
-    });
-
-    this.els.rangeFocal.addEventListener('input', (e) => {
-      const val = Number(e.target.value);
-      this.worker?.postMessage({ type: 'params', focalScale: val });
-      this.els.valFocal.textContent = `${val.toFixed(2)}x`;
     });
 
     this.els.toggleMarkerBoxes.addEventListener('change', (e) => {
@@ -464,20 +624,43 @@ export class CameraApp {
     window.addEventListener('resize', () => this._syncHudCanvasSize());
   }
 
-  /**
-   * Executed directly inside the user's button tap event for full iOS Safari compliance.
-   */
+  _syncOpticsUi() {
+    this.els.rangeK1.value = String(this.optics.k1);
+    this.els.valK1.textContent = this.optics.k1.toFixed(2);
+    this.els.rangeFocal.value = String(this.optics.focalScale);
+    this.els.valFocal.textContent = `${this.optics.focalScale.toFixed(2)}×`;
+    this.els.valHwZoom.textContent = `${this.optics.hwZoom.toFixed(2)}×`;
+
+    const chips = this.els.presetChips.querySelectorAll('[data-lens-preset]');
+    chips.forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.lensPreset === this.optics.presetId);
+    });
+  }
+
+  async _applyHardwareZoom(zoomVal) {
+    if (!this.videoTrack || !this.hwZoomCaps) return;
+    const clamped = Math.max(this.hwZoomCaps.min, Math.min(this.hwZoomCaps.max, zoomVal));
+    this.optics.hwZoom = clamped;
+    this.els.rangeHwZoom.value = String(clamped);
+    this.els.valHwZoom.textContent = `${clamped.toFixed(2)}×`;
+    this._saveOptics();
+    this._pushOpticsToWorker();
+    try {
+      await this.videoTrack.applyConstraints({ advanced: [{ zoom: clamped }] });
+    } catch {
+      // Some browsers reject rapid zoom updates; ignore safely
+    }
+  }
+
   async _handleStartGesture() {
     this.els.btnStartCamera.disabled = true;
     this.els.btnStartCamera.textContent = 'カメラを起動中...';
     this.els.gateError.classList.add('hidden');
 
-    // 1. Request iOS DeviceMotion / DeviceOrientation permissions inside click handler
     const imuGranted = await this.imuBridge.requestPermissions();
     this.els.imuBadge.textContent = imuGranted ? 'IMU ON' : 'IMU OFF';
     this.els.imuBadge.classList.toggle('badge-ok', imuGranted);
 
-    // 2. Request rear camera video stream (720p max keeps mobile decode & recording fast)
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       this._showGateError(
         'カメラAPIが利用できません。HTTPS接続（GitHub Pagesまたはmkcert/トンネル）でアクセスしてください。'
@@ -502,9 +685,30 @@ export class CameraApp {
       await this.els.video.play();
 
       const track = this.stream.getVideoTracks()[0];
-      const settings = track?.getSettings?.();
-      if (settings?.zoom && settings.zoom > 1) {
-        this.worker?.postMessage({ type: 'params', zoom: settings.zoom });
+      this.videoTrack = track || null;
+
+      // Detect hardware optical/digital zoom capability (great for eliminating close-up fisheye!)
+      const caps = track?.getCapabilities?.();
+      if (caps && caps.zoom && caps.zoom.max > caps.zoom.min) {
+        this.hwZoomCaps = {
+          min: caps.zoom.min,
+          max: Math.min(4.0, caps.zoom.max),
+          step: caps.zoom.step || 0.1,
+        };
+        this.els.rangeHwZoom.min = String(this.hwZoomCaps.min);
+        this.els.rangeHwZoom.max = String(this.hwZoomCaps.max);
+        this.els.rangeHwZoom.step = String(Math.max(0.05, this.hwZoomCaps.step));
+        this.els.hwZoomGroup.classList.remove('hidden');
+
+        const currentZoom = track.getSettings?.()?.zoom || 1.0;
+        const targetZoom = Math.max(
+          this.hwZoomCaps.min,
+          Math.min(this.hwZoomCaps.max, this.optics.hwZoom || currentZoom)
+        );
+        await this._applyHardwareZoom(targetZoom);
+      } else {
+        this.optics.hwZoom = 1.0;
+        this._pushOpticsToWorker();
       }
 
       this.els.startGate.classList.add('hidden');
@@ -570,21 +774,15 @@ export class CameraApp {
 
   _syncHudCanvasSize() {
     const rect = this.els.stage.getBoundingClientRect();
-    // Use 1x pixel ratio for preview overlay canvas (4x less fill cost than Retina dpr=2)
     this.els.hudCanvas.width = Math.max(1, Math.round(rect.width));
     this.els.hudCanvas.height = Math.max(1, Math.round(rect.height));
   }
 
-  /**
-   * Lightweight frame pump: only copies & transfers a frame when the Worker is idle
-   * and the video element has actually decoded a new frame (zero queue buildup).
-   */
   _startFramePump() {
     const pump = (now) => {
       if (!this.running) return;
       this._rafId = requestAnimationFrame(pump);
 
-      // Forward fresh IMU telemetry to worker (~30Hz)
       if (this.imuBridge.imuActive && now - this._lastImuForwardMs >= 30) {
         this._lastImuForwardMs = now;
         this.worker?.postMessage({
@@ -600,7 +798,6 @@ export class CameraApp {
       const video = this.els.video;
       if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
 
-      // Skip duplicate frames when camera delivers 30fps on a 60/120Hz screen
       if (video.currentTime === this.lastVideoTime) return;
       this.lastVideoTime = video.currentTime;
 
@@ -631,7 +828,7 @@ export class CameraApp {
           nowMs: now,
           xrFallback,
         },
-        [buffer] // Zero-copy transfer to worker
+        [buffer]
       );
     };
 
@@ -652,6 +849,22 @@ export class CameraApp {
     } else {
       this.els.trackDot.className = 'status-dot dot-red';
       this.els.trackLabel.textContent = this.qrScanning ? 'QRスキャン中' : 'ロスト';
+    }
+  }
+
+  _updateOpticsMeter(result) {
+    if (!this.opticsOpen || !result) return;
+    const yaw = result.yawDeg != null ? `${result.yawDeg >= 0 ? '+' : ''}${result.yawDeg.toFixed(1)}°` : '--°';
+    const pitch = result.pitchDeg != null ? `${result.pitchDeg >= 0 ? '+' : ''}${result.pitchDeg.toFixed(1)}°` : '--°';
+    this.els.optYaw.textContent = yaw;
+    this.els.optPitch.textContent = pitch;
+    this.els.optZ.textContent = result.pos ? `${Math.round(result.pos.z)} mm` : '-- mm';
+    if (result.rmsePx != null) {
+      this.els.optRmse.textContent = `${result.rmsePx.toFixed(2)} px`;
+      this.els.optRmse.style.color = result.rmsePx < 1.0 ? '#4ade80' : result.rmsePx < 2.2 ? '#fbbf24' : '#f87171';
+    } else {
+      this.els.optRmse.textContent = '-- px';
+      this.els.optRmse.style.color = '';
     }
   }
 
@@ -747,6 +960,9 @@ export class CameraApp {
     this.els.cdbgMode.textContent = result.mode;
     this.els.cdbgMarkers.textContent = `${result.markerCount} / 4`;
     this.els.cdbgRmse.textContent = result.rmsePx != null ? `${result.rmsePx.toFixed(2)} px` : '-- px';
+    if (result.yawDeg != null && result.pitchDeg != null) {
+      this.els.cdbgAngle.textContent = `${result.yawDeg.toFixed(0)}° / ${result.pitchDeg.toFixed(0)}°`;
+    }
     if (result.pos) {
       this.els.cdbgX.textContent = `${result.pos.x.toFixed(1)} mm`;
       this.els.cdbgY.textContent = `${result.pos.y.toFixed(1)} mm`;

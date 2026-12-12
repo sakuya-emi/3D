@@ -20,6 +20,7 @@ const flowImu = new OpticalFlowImuTracker();
 
 let focalScale = 0.78;
 let zoom = 1.0;
+let undistortK1 = 0.06;
 let displayConfig = {
   widthMm: 64.5,
   heightMm: 139.5,
@@ -78,8 +79,9 @@ self.onmessage = (ev) => {
   }
 
   if (msg.type === 'params') {
-    if (msg.focalScale != null) focalScale = Math.max(0.5, Math.min(1.8, Number(msg.focalScale) || 0.85));
-    if (msg.zoom != null) zoom = Math.max(1.0, Math.min(4.0, Number(msg.zoom) || 1.0));
+    if (msg.focalScale != null) focalScale = Math.max(0.35, Math.min(2.2, Number(msg.focalScale) || 0.78));
+    if (msg.zoom != null) zoom = Math.max(1.0, Math.min(5.0, Number(msg.zoom) || 1.0));
+    if (msg.k1 != null) undistortK1 = Math.max(-0.35, Math.min(0.65, Number(msg.k1) || 0));
     return;
   }
 
@@ -95,7 +97,7 @@ self.onmessage = (ev) => {
     const { buffer, width, height, qrScanning, baseHref, nowMs, xrFallback } = msg;
     const data = new Uint8ClampedArray(buffer);
     const imageData = { data, width, height };
-    const intrinsics = estimateIntrinsics(width, height, { focalScale, zoom });
+    const intrinsics = estimateIntrinsics(width, height, { focalScale, zoom, k1: undistortK1 });
 
     let qrHit = null;
 
@@ -235,6 +237,11 @@ self.onmessage = (ev) => {
           };
         }
       }
+    }
+
+    if (result && result.pos) {
+      result.yawDeg = (Math.atan2(result.pos.x, Math.max(1, result.pos.z)) * 180) / Math.PI;
+      result.pitchDeg = (Math.atan2(result.pos.y, Math.max(1, result.pos.z)) * 180) / Math.PI;
     }
 
     self.postMessage({
