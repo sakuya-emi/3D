@@ -1,6 +1,9 @@
 /**
- * Dedicated Web Worker for Computer Vision (ArUco detection + jsQR + Planar PnP + Optical Flow).
- * Keeps the main UI thread, camera preview, WebRTC transport, and MediaRecorder silky smooth at 60fps.
+ * Dedicated Web Worker for Computer Vision:
+ * - High-resolution QR scanning (`qr_scan` using jsQR with attemptBoth) + 4-corner 3D calibration
+ * - External QR calibration (`qr_calibrate` when native BarcodeDetector finds corners on main thread)
+ * - Fast session-isolated ArUco detection (4-ID pruned dictionary + sub-pixel corners)
+ * - Planar PnP + radial fisheye undistortion (k1) + Layer B Optical Flow / IMU fallback
  */
 
 import jsQR from 'jsqr';
@@ -27,7 +30,7 @@ let displayConfig = {
   markerSizeMm: DEFAULT_DISPLAY_SETTINGS.markerSizeMm,
   markerMarginMm: DEFAULT_DISPLAY_SETTINGS.markerMarginMm,
   mset: 0,
-  qrSizeMm: 46,
+  qrSizeMm: 42,
 };
 let markerLayout = getSessionMarkerWorldLayout(displayConfig);
 restrictDetectorToMarkerSet(detector, displayConfig.mset);
@@ -36,7 +39,6 @@ let wasFallback = false;
 let hasEverLocked = false;
 let lastValidPose = { pos: { ...DEFAULT_CAMERA_POSE }, R: null, rmsePx: 0 };
 let lastOutputPos = { ...DEFAULT_CAMERA_POSE };
-let lastQrScanMs = 0;
 
 function updateConfig(partial) {
   displayConfig = {
@@ -51,22 +53,61 @@ function updateConfig(partial) {
 
 function parsePairingUrl(raw, baseHref) {
   try {
-    const url = new URL(raw, baseHref || 'https://localhost/');
+    const trimmed = String(raw || '').trim();
+    const url = new URL(trimmed, baseHref || 'https://localhost/');
     const p = url.searchParams;
     const room = p.get('room');
     if (!room) return null;
+    const w = Number(p.get('w') ?? 64.5);
+    const h = Number(p.get('h') ?? 139.5);
+    const minSide = Math.min(w, h);
+    const defaultQrMm = Math.min(Math.max(minSide * 0.58, 34), 92);
     return {
       room: room.trim().toLowerCase(),
       mset: Number(p.get('mset') ?? 0),
-      widthMm: Number(p.get('w') ?? 64.5),
-      heightMm: Number(p.get('h') ?? 139.5),
+      widthMm: w,
+      heightMm: h,
       markerSizeMm: p.has('ms') ? Number(p.get('ms')) : undefined,
       markerMarginMm: p.has('mg') ? Number(p.get('mg')) : undefined,
-      qrSizeMm: p.has('qr') ? Number(p.get('qr')) : undefined,
+      qrSizeMm: p.has('qr') ? Number(p.get('qr')) : defaultQrMm,
     };
   } catch {
     return null;
   }
+}
+
+function applyQrCalibration(parsed, location, fullW, fullH, nowMs) {
+  updateConfig({
+    widthMm: parsed.widthMm,
+    heightMm: parsed.heightMm,
+    mset: parsed.mset,
+    markerSizeMm: parsed.markerSizeMm,
+    markerMarginMm: parsed.markerMarginMm,
+    qrSizeMm: parsed.qrSizeMm,
+  });
+
+  let calibPose = null;
+  if (location && fullW > 0 && fullH > 0) {
+    const intrinsics = estimateIntrinsics(fullW, fullH, {
+      focalScale,
+      zoom,
+      k1: undistortK1,
+    });
+    const qrSizeMm = parsed.qrSizeMm || Math.min(parsed.widthMm, parsed.heightMm) * 0.58;
+    calibPose = estimatePoseFromQR(location, qrSizeMm, intrinsics);
+    if (calibPose) {
+      hasEverLocked = true;
+      lastValidPose = calibPose;
+      lastOutputPos = smoother.reset(calibPose.pos, nowMs);
+      flowImu.syncAnchor(calibPose.pos, calibPose.R, nowMs);
+    }
+  }
+
+  return {
+    ...parsed,
+    calibPos: calibPose?.pos || null,
+    calibR: calibPose?.R || null,
+  };
 }
 
 self.onmessage = (ev) => {
@@ -93,47 +134,70 @@ self.onmessage = (ev) => {
     return;
   }
 
+  // External native BarcodeDetector hit -> run 4-corner 3D calibration inside worker
+  if (msg.type === 'qr_calibrate') {
+    const parsed = parsePairingUrl(msg.rawData, msg.baseHref);
+    if (!parsed) {
+      self.postMessage({ type: 'qr_result', qrHit: null });
+      return;
+    }
+    const qrHit = applyQrCalibration(parsed, msg.location, msg.fullW, msg.fullH, msg.nowMs);
+    self.postMessage({ type: 'qr_result', qrHit });
+    return;
+  }
+
+  // Dedicated high-resolution QR scan pass (runs on crisp 560x560 center crop or full frame)
+  if (msg.type === 'qr_scan') {
+    const { buffer, width, height, crop, fullW, fullH, baseHref, nowMs } = msg;
+    const data = new Uint8ClampedArray(buffer);
+    const code = jsQR(data, width, height, { inversionAttempts: 'attemptBoth' });
+    if (!code || !code.data) {
+      self.postMessage({ type: 'qr_result', qrHit: null });
+      return;
+    }
+
+    const parsed = parsePairingUrl(code.data, baseHref);
+    if (!parsed) {
+      self.postMessage({ type: 'qr_result', qrHit: null, rawNonPairing: code.data });
+      return;
+    }
+
+    // Map crop-space corners back to full-video coordinates for accurate PnP calibration
+    const mapPt = (pt) => {
+      if (!crop) return pt;
+      return {
+        x: crop.sx + (pt.x / width) * crop.sw,
+        y: crop.sy + (pt.y / height) * crop.sh,
+      };
+    };
+    const mappedLocation = code.location
+      ? {
+          topLeftCorner: mapPt(code.location.topLeftCorner),
+          topRightCorner: mapPt(code.location.topRightCorner),
+          bottomRightCorner: mapPt(code.location.bottomRightCorner),
+          bottomLeftCorner: mapPt(code.location.bottomLeftCorner),
+        }
+      : null;
+
+    const qrHit = applyQrCalibration(
+      parsed,
+      mappedLocation,
+      fullW || width,
+      fullH || height,
+      nowMs
+    );
+    self.postMessage({ type: 'qr_result', qrHit });
+    return;
+  }
+
+  // Main real-time ArUco + Hybrid Tracking frame pass
   if (msg.type === 'frame') {
-    const { buffer, width, height, qrScanning, baseHref, nowMs, xrFallback } = msg;
+    const { buffer, width, height, nowMs, xrFallback } = msg;
     const data = new Uint8ClampedArray(buffer);
     const imageData = { data, width, height };
     const intrinsics = estimateIntrinsics(width, height, { focalScale, zoom, k1: undistortK1 });
 
-    let qrHit = null;
-
-    // 1. Optional QR scan + 4-corner initial 3D calibration (throttled ~8Hz)
-    if (qrScanning && nowMs - lastQrScanMs >= 120) {
-      lastQrScanMs = nowMs;
-      const code = jsQR(data, width, height, { inversionAttempts: 'dontInvert' });
-      if (code && code.data) {
-        const parsed = parsePairingUrl(code.data, baseHref);
-        if (parsed) {
-          updateConfig({
-            widthMm: parsed.widthMm,
-            heightMm: parsed.heightMm,
-            mset: parsed.mset,
-            markerSizeMm: parsed.markerSizeMm,
-            markerMarginMm: parsed.markerMarginMm,
-            qrSizeMm: parsed.qrSizeMm,
-          });
-          const qrSizeMm = parsed.qrSizeMm || Math.min(parsed.widthMm, parsed.heightMm) * 0.65;
-          const calibPose = estimatePoseFromQR(code.location, qrSizeMm, intrinsics);
-          if (calibPose) {
-            hasEverLocked = true;
-            lastValidPose = calibPose;
-            lastOutputPos = smoother.reset(calibPose.pos, nowMs);
-            flowImu.syncAnchor(calibPose.pos, calibPose.R, nowMs);
-          }
-          qrHit = {
-            ...parsed,
-            calibPos: calibPose?.pos || null,
-            calibR: calibPose?.R || null,
-          };
-        }
-      }
-    }
-
-    // 2. Layer A: Fast session-isolated ArUco detection
+    // Layer A: Fast session-isolated ArUco detection
     const rawMarkers = detector.detect(imageData);
     const validMarkers = [];
     const seenIds = new Set();
@@ -179,7 +243,6 @@ self.onmessage = (ev) => {
         lastValidPose = solved;
         lastOutputPos = smoothed;
         flowImu.syncAnchor(smoothed, solved.R, nowMs);
-        // Only keep latest grayscale reference when locked so fallback handoff has 1 fresh frame
         flowImu.pushFrame(data, width, height);
 
         result = {
@@ -194,7 +257,7 @@ self.onmessage = (ev) => {
       }
     }
 
-    // 3. Layer B: Fallback when no valid session markers detected
+    // Layer B: Fallback when no valid session markers detected
     if (!result) {
       flowImu.pushFrame(data, width, height);
 
@@ -248,7 +311,6 @@ self.onmessage = (ev) => {
       type: 'result',
       width,
       height,
-      qrHit,
       result,
     });
   }

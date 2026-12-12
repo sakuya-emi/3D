@@ -128,9 +128,6 @@ export class DisplayApp {
     url.searchParams.set('mset', String(this.mset));
     url.searchParams.set('w', String(cfg.widthMm));
     url.searchParams.set('h', String(cfg.heightMm));
-    url.searchParams.set('ms', String(cfg.markerSizeMm));
-    url.searchParams.set('mg', String(cfg.markerMarginMm));
-    url.searchParams.set('qr', String(cfg.qrSizeMm));
     return url.toString();
   }
 
@@ -641,18 +638,18 @@ export class DisplayApp {
 
   async _renderQrCode(cfg = this._getPhysicalConfig()) {
     const url = this._buildPairingUrl(cfg);
-    // Size the QR canvas cleanly in CSS pixels matching qrSizeMm so QR calibration is physically accurate
+    // Size QR cleanly at 210..260px with low-density Level L & generous margin for effortless scanning
     const vw = window.innerWidth || 390;
     const pxPerMm = vw / Math.max(20, cfg.widthMm);
-    const targetPx = Math.round(Math.min(Math.max(cfg.qrSizeMm * pxPerMm, 148), 240));
+    const targetPx = Math.round(Math.min(Math.max(cfg.qrSizeMm * pxPerMm, 210), 260));
 
     try {
       await QRCode.toCanvas(this.els.qrCanvas, url, {
         width: targetPx,
-        margin: 2,
-        errorCorrectionLevel: 'M',
+        margin: 3,
+        errorCorrectionLevel: 'L',
         color: {
-          dark: '#090d14',
+          dark: '#000000',
           light: '#ffffff',
         },
       });

@@ -43,9 +43,25 @@ export class CameraApp {
     this.visionMaxDim = 540; // Caps longest side (540x304 landscape or 304x540 portrait)
     this.latestRecording = null;
 
-    // Offscreen downscale canvas for worker input
+    // Offscreen downscale canvas for ArUco tracking worker input
     this.visionCanvas = document.createElement('canvas');
     this.visionCtx = this.visionCanvas.getContext('2d', { willReadFrequently: true });
+
+    // Dedicated high-resolution QR scan canvas (560x560 crisp center crop straight from native video)
+    this.qrCanvas = document.createElement('canvas');
+    this.qrCtx = this.qrCanvas.getContext('2d', { willReadFrequently: true });
+    this.qrScanBusy = false;
+    this._lastQrTickMs = 0;
+    this._qrScanFlip = false;
+    this.qrFlashUntilMs = 0;
+    this.barcodeDetector = null;
+    if (typeof window !== 'undefined' && 'BarcodeDetector' in window) {
+      try {
+        this.barcodeDetector = new window.BarcodeDetector({ formats: ['qr_code'] });
+      } catch {
+        this.barcodeDetector = null;
+      }
+    }
 
     // Worker pipeline state (zero backlog: never queues frames)
     this.worker = null;
@@ -130,7 +146,19 @@ export class CameraApp {
 
     this.worker.onmessage = (ev) => {
       const msg = ev.data;
-      if (!msg || msg.type !== 'result') return;
+      if (!msg) return;
+
+      if (msg.type === 'qr_result') {
+        this.qrScanBusy = false;
+        if (msg.qrHit && this.qrScanning) {
+          this._handleQrRecognized(msg.qrHit);
+        } else if (msg.rawNonPairing && this.qrScanning) {
+          this._showToast('このアプリ以外のQRコードです。Display画面のQRを映してください');
+        }
+        return;
+      }
+
+      if (msg.type !== 'result') return;
       this.workerBusy = false;
 
       const now = performance.now();
@@ -143,24 +171,6 @@ export class CameraApp {
 
       this.lastVisionW = msg.width;
       this.lastVisionH = msg.height;
-
-      if (msg.qrHit && this.qrScanning) {
-        const qrHit = msg.qrHit;
-        this.pairedRoom = qrHit.room;
-        this.pairedMset = qrHit.mset;
-        this._setQrScanning(false);
-        this._refreshSessionLabels();
-        this.client.connect(this.pairedRoom, this.pairedMset);
-        if (qrHit.calibPos) {
-          this.webxr.syncAnchor(qrHit.calibPos, qrHit.calibR);
-          this.client.sendCalibration(qrHit.calibPos);
-          this._showToast(
-            `接続＆初期キャリブレーション完了 (Z=${Math.round(qrHit.calibPos.z)}mm)`
-          );
-        } else {
-          this._showToast(`Room ${this.pairedRoom.toUpperCase()} に接続中...`);
-        }
-      }
 
       const result = msg.result;
       if (!result) return;
@@ -187,6 +197,30 @@ export class CameraApp {
       this._updateOpticsMeter(result);
       this._updateDebugPanel(result);
     };
+  }
+
+  _handleQrRecognized(qrHit) {
+    this.pairedRoom = qrHit.room;
+    this.pairedMset = qrHit.mset;
+    this.qrFlashUntilMs = performance.now() + 500;
+    try {
+      navigator.vibrate?.(45);
+    } catch {
+      // ignore
+    }
+    this._setQrScanning(false);
+    this._refreshSessionLabels();
+    this.client.connect(this.pairedRoom, this.pairedMset);
+    if (qrHit.calibPos) {
+      this.webxr.syncAnchor(qrHit.calibPos, qrHit.calibR);
+      this.client.sendCalibration(qrHit.calibPos);
+      this._showToast(
+        `QR認識！Room ${this.pairedRoom.toUpperCase()} に接続中 (初期Z=${Math.round(qrHit.calibPos.z)}mm)`
+      );
+    } else {
+      this._showToast(`QR認識！Room ${this.pairedRoom.toUpperCase()} に接続中...`);
+    }
+    this._drawPreviewHud(this.lastResult, this.lastVisionW, this.lastVisionH);
   }
 
   _initPeerClient() {
@@ -281,8 +315,9 @@ export class CameraApp {
         <!-- QR Scan Banner -->
         <div class="qr-scan-banner hidden" id="qr-scan-banner">
           <div class="scan-banner-inner">
-            <span>Display端末のQRコードを枠内に映してください</span>
-            <button type="button" class="btn-ghost-sm hidden" id="btn-cancel-qr">キャンセル</button>
+            <span>DisplayのQRを枠内に映してください</span>
+            <button type="button" class="btn-ghost-sm" id="btn-manual-room">ID入力</button>
+            <button type="button" class="btn-ghost-sm hidden" id="btn-cancel-qr">閉じる</button>
           </div>
         </div>
 
@@ -444,6 +479,7 @@ export class CameraApp {
       btnRescanQr: q('btn-rescan-qr'),
       btnCamDebug: q('btn-cam-debug'),
       qrScanBanner: q('qr-scan-banner'),
+      btnManualRoom: q('btn-manual-room'),
       btnCancelQr: q('btn-cancel-qr'),
       toast: q('camera-toast'),
       opticsPanel: q('cam-optics-panel'),
@@ -564,6 +600,24 @@ export class CameraApp {
     this.els.btnRescanQr.addEventListener('click', () => {
       this._setQrScanning(!this.qrScanning);
       this._drawPreviewHud(this.lastResult, this.lastVisionW, this.lastVisionH);
+    });
+
+    this.els.btnManualRoom.addEventListener('click', () => {
+      const input = window.prompt(
+        'Display 画面に表示されている 6文字の ROOM ID を入力してください:',
+        this.pairedRoom ? this.pairedRoom.toUpperCase() : ''
+      );
+      if (!input) return;
+      const room = input.trim().toLowerCase();
+      if (room.length < 3) {
+        this._showToast('ROOM ID が短すぎます');
+        return;
+      }
+      this.pairedRoom = room;
+      this._setQrScanning(false);
+      this._refreshSessionLabels();
+      this.client.connect(this.pairedRoom, this.pairedMset);
+      this._showToast(`Room ${this.pairedRoom.toUpperCase()} へ接続中...`);
     });
 
     this.els.btnCancelQr.addEventListener('click', () => {
@@ -762,20 +816,136 @@ export class CameraApp {
   _updateConnStatus(status) {
     const map = {
       idle: { text: '未接続', dot: 'dot-amber' },
-      connecting: { text: '接続中...', dot: 'dot-amber' },
-      reconnecting: { text: '再接続中', dot: 'dot-amber' },
-      connected: { text: `接続済 (${this.pairedRoom || ''})`, dot: 'dot-green' },
+      connecting: { text: `接続中 (${(this.pairedRoom || '').toUpperCase()})`, dot: 'dot-amber' },
+      reconnecting: { text: '再接続中...', dot: 'dot-amber' },
+      peer_unavailable: { text: 'Display待機確認', dot: 'dot-red' },
+      connected: { text: `同期中 (${(this.pairedRoom || '').toUpperCase()})`, dot: 'dot-green' },
       error: { text: '通信エラー', dot: 'dot-red' },
     };
     const info = map[status] || map.idle;
     this.els.camConnLabel.textContent = info.text;
     this.els.camConnDot.className = `status-dot ${info.dot}`;
+    if (status === 'peer_unavailable') {
+      this._showToast('Display側が見つかりません。Display画面を開いた状態で再試行します');
+    } else if (status === 'connected') {
+      this._showToast(`Display (${(this.pairedRoom || '').toUpperCase()}) と同期しました！`);
+    }
   }
 
   _syncHudCanvasSize() {
     const rect = this.els.stage.getBoundingClientRect();
     this.els.hudCanvas.width = Math.max(1, Math.round(rect.width));
     this.els.hudCanvas.height = Math.max(1, Math.round(rect.height));
+  }
+
+  _dispatchQrScan(video, now) {
+    if (this.qrScanBusy || !this.worker) return;
+    if (now - this._lastQrTickMs < 150) return;
+    this._lastQrTickMs = now;
+
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (!vw || !vh) return;
+
+    // Engine 1: Native hardware BarcodeDetector (Android Chrome / supported browsers)
+    if (this.barcodeDetector) {
+      this.qrScanBusy = true;
+      this.barcodeDetector
+        .detect(video)
+        .then((codes) => {
+          if (!this.qrScanning) {
+            this.qrScanBusy = false;
+            return;
+          }
+          const hit = codes && codes.find((c) => c.rawValue);
+          if (hit) {
+            const pts = hit.cornerPoints;
+            const loc =
+              pts && pts.length >= 4
+                ? {
+                    topLeftCorner: pts[0],
+                    topRightCorner: pts[1],
+                    bottomRightCorner: pts[2],
+                    bottomLeftCorner: pts[3],
+                  }
+                : null;
+            this.worker?.postMessage({
+              type: 'qr_calibrate',
+              rawData: hit.rawValue,
+              location: loc,
+              fullW: vw,
+              fullH: vh,
+              baseHref: window.location.href,
+              nowMs: performance.now(),
+            });
+          } else {
+            // Also fallback to high-res jsQR pass if native detector missed on glare
+            this.qrScanBusy = false;
+            this._sendHighResJsQrPass(video, now);
+          }
+        })
+        .catch(() => {
+          this.barcodeDetector = null;
+          this.qrScanBusy = false;
+          this._sendHighResJsQrPass(video, now);
+        });
+      return;
+    }
+
+    // Engine 2: High-res jsQR in worker (iOS Safari + all browsers)
+    this._sendHighResJsQrPass(video, now);
+  }
+
+  _sendHighResJsQrPass(video, now) {
+    if (this.qrScanBusy || !this.worker) return;
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (!vw || !vh) return;
+
+    // Alternate between crisp 560x560 center square crop (huge pixels/module!) and full-frame scan
+    this._qrScanFlip = !this._qrScanFlip;
+    let sx = 0, sy = 0, sw = vw, sh = vh;
+    let outW, outH, crop;
+
+    if (this._qrScanFlip) {
+      const side = Math.round(Math.min(vw, vh) * 0.72);
+      sx = Math.round((vw - side) * 0.5);
+      sy = Math.round((vh - side) * 0.5);
+      sw = side;
+      sh = side;
+      outW = Math.min(560, side);
+      outH = outW;
+      crop = { sx, sy, sw, sh };
+    } else {
+      const scale = Math.min(1, 640 / Math.max(vw, vh));
+      outW = Math.round(vw * scale);
+      outH = Math.round(vh * scale);
+      crop = null;
+    }
+
+    if (this.qrCanvas.width !== outW || this.qrCanvas.height !== outH) {
+      this.qrCanvas.width = outW;
+      this.qrCanvas.height = outH;
+    }
+    this.qrCtx.drawImage(video, sx, sy, sw, sh, 0, 0, outW, outH);
+    const img = this.qrCtx.getImageData(0, 0, outW, outH);
+    const buffer = img.data.buffer;
+
+    this.qrScanBusy = true;
+    this.worker.postMessage(
+      {
+        type: 'qr_scan',
+        buffer,
+        width: outW,
+        height: outH,
+        crop,
+        fullW: vw,
+        fullH: vh,
+        baseHref: window.location.href,
+        nowMs: now,
+      },
+      [buffer]
+    );
   }
 
   _startFramePump() {
@@ -793,10 +963,20 @@ export class CameraApp {
         });
       }
 
-      if (this.workerBusy || !this.worker) return;
-
       const video = this.els.video;
       if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+
+      // Keep reticle visible cleanly while scanning for QR
+      if (this.qrScanning) {
+        this._dispatchQrScan(video, now);
+        // While unpaired & scanning QR, skip ArUco work so 100% CPU goes to instant QR decode!
+        if (!this.pairedRoom) {
+          this._drawPreviewHud(null, video.videoWidth, video.videoHeight);
+          return;
+        }
+      }
+
+      if (this.workerBusy || !this.worker) return;
 
       if (video.currentTime === this.lastVideoTime) return;
       this.lastVideoTime = video.currentTime;
@@ -823,8 +1003,6 @@ export class CameraApp {
           buffer,
           width: targetW,
           height: targetH,
-          qrScanning: this.qrScanning,
-          baseHref: window.location.href,
           nowMs: now,
           xrFallback,
         },
@@ -936,14 +1114,15 @@ export class CameraApp {
       ctx.restore();
     }
 
-    if (this.qrScanning) {
-      const size = Math.min(cw, ch) * 0.56;
+    const qrFlashActive = performance.now() < this.qrFlashUntilMs;
+    if (this.qrScanning || qrFlashActive) {
+      const size = Math.min(cw, ch) * 0.62;
       const rx = (cw - size) * 0.5;
       const ry = (ch - size) * 0.5;
       const len = size * 0.14;
 
-      ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 3;
+      ctx.strokeStyle = qrFlashActive ? '#22c55e' : '#38bdf8';
+      ctx.lineWidth = qrFlashActive ? 4.5 : 3;
       ctx.beginPath();
       ctx.moveTo(rx, ry + len); ctx.lineTo(rx, ry); ctx.lineTo(rx + len, ry);
       ctx.moveTo(rx + size - len, ry); ctx.lineTo(rx + size, ry); ctx.lineTo(rx + size, ry + len);
