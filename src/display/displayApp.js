@@ -663,15 +663,20 @@ export class DisplayApp {
     const cfg = this._getPhysicalConfig();
 
     this.host = new DisplayPeerHost(this.roomId, {
-      onStatus: (status) => {
+      onStatus: (status, meta) => {
         this.connectionStatus = status;
-        this._updateConnPill(status);
+        this._updateConnPill(status, meta);
         if (status === 'connected') {
           this.pointerPreviewEnabled = false;
           this.els.togglePointerPreview.checked = false;
           // Auto-hide QR modal as soon as Camera connects so 3D view + 4 corner markers are clear!
           this._setQrOpen(false);
           this.host.sendConfig(this._getPhysicalConfig());
+        }
+      },
+      onTransport: (transport) => {
+        if (this.connectionStatus === 'connected') {
+          this._updateConnPill('connected', { transport });
         }
       },
       onRtt: (rtt) => {
@@ -696,12 +701,14 @@ export class DisplayApp {
     this.host.start();
   }
 
-  _updateConnPill(status) {
+  _updateConnPill(status, meta) {
+    const t = meta?.transport || this.host?.transport;
+    const tag = t === 'p2p' ? ' (P2P)' : t === 'wss' ? ' (WSS)' : '';
     const map = {
-      initializing: { text: 'P2P初期化中...', dot: 'dot-amber' },
+      initializing: { text: '接続準備中...', dot: 'dot-amber' },
       waiting: { text: '接続待機中', dot: 'dot-amber' },
       reconnecting: { text: '再接続中...', dot: 'dot-amber' },
-      connected: { text: 'カメラ接続中', dot: 'dot-green' },
+      connected: { text: `カメラ接続中${tag}`, dot: 'dot-green' },
       error: { text: '通信エラー', dot: 'dot-red' },
     };
     const info = map[status] || map.waiting;

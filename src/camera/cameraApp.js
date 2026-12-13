@@ -107,6 +107,12 @@ export class CameraApp {
     this._initWorker();
     this._checkWebXRSupport();
     this._initPeerClient();
+
+    // If opened via native smartphone QR scan (?room=...), connect IMMEDIATELY on page load
+    // so the Display phone switches out of QR mode right away even before tapping Start!
+    if (this.pairedRoom) {
+      this.client.connect(this.pairedRoom, this.pairedMset);
+    }
   }
 
   _loadOptics() {
@@ -225,9 +231,14 @@ export class CameraApp {
 
   _initPeerClient() {
     this.client = new CameraPeerClient({
-      onStatus: (status) => {
+      onStatus: (status, meta) => {
         this.connStatus = status;
-        this._updateConnStatus(status);
+        this._updateConnStatus(status, meta);
+      },
+      onTransport: (transport) => {
+        if (this.connStatus === 'connected') {
+          this._updateConnStatus('connected', { transport });
+        }
       },
       onRtt: (rtt) => {
         this.rttMs = rtt;
@@ -273,6 +284,10 @@ export class CameraApp {
             <div class="eyebrow">CAMERA MODE · TRACK &amp; RECORD</div>
             <h1>撮影・トラッキングを開始</h1>
             <p class="gate-desc">${roomSummary}</p>
+            <div class="status-pill ${hasInitialRoom ? '' : 'hidden'}" id="gate-conn-pill">
+              <span class="status-dot dot-amber" id="gate-conn-dot"></span>
+              <span id="gate-conn-text">Display (${(this.pairedRoom || '').toUpperCase()}) へ接続中...</span>
+            </div>
 
             <ul class="gate-checklist">
               <li>Web Worker 非同期処理で滑らかに専用ArUcoマーカーを追跡</li>
@@ -467,6 +482,8 @@ export class CameraApp {
       video: q('camera-video'),
       hudCanvas: q('camera-hud-canvas'),
       startGate: q('camera-start-gate'),
+      gateConnDot: q('gate-conn-dot'),
+      gateConnText: q('gate-conn-text'),
       gateError: q('gate-error'),
       btnStartCamera: q('btn-start-camera'),
       topbar: q('camera-topbar'),
@@ -813,18 +830,36 @@ export class CameraApp {
     }
   }
 
-  _updateConnStatus(status) {
+  _updateConnStatus(status, meta) {
+    const transportTag =
+      meta?.transport === 'p2p' || this.client?.transport === 'p2p'
+        ? 'P2P'
+        : meta?.transport === 'wss' || this.client?.transport === 'wss'
+          ? 'WSS'
+          : '';
     const map = {
       idle: { text: '未接続', dot: 'dot-amber' },
       connecting: { text: `接続中 (${(this.pairedRoom || '').toUpperCase()})`, dot: 'dot-amber' },
       reconnecting: { text: '再接続中...', dot: 'dot-amber' },
       peer_unavailable: { text: 'Display待機確認', dot: 'dot-red' },
-      connected: { text: `同期中 (${(this.pairedRoom || '').toUpperCase()})`, dot: 'dot-green' },
+      connected: {
+        text: `同期中 (${(this.pairedRoom || '').toUpperCase()}${transportTag ? '·' + transportTag : ''})`,
+        dot: 'dot-green',
+      },
       error: { text: '通信エラー', dot: 'dot-red' },
     };
     const info = map[status] || map.idle;
     this.els.camConnLabel.textContent = info.text;
     this.els.camConnDot.className = `status-dot ${info.dot}`;
+
+    if (this.els.gateConnDot && this.els.gateConnText) {
+      this.els.gateConnDot.className = `status-dot ${info.dot}`;
+      this.els.gateConnText.textContent =
+        status === 'connected'
+          ? `Display (${(this.pairedRoom || '').toUpperCase()}) と同期完了！ボタンを押して開始`
+          : info.text;
+    }
+
     if (status === 'peer_unavailable') {
       this._showToast('Display側が見つかりません。Display画面を開いた状態で再試行します');
     } else if (status === 'connected') {
